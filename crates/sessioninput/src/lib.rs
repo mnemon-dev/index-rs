@@ -3,6 +3,7 @@ pub(crate) mod envelopes;
 pub(crate) mod exports;
 pub mod formats;
 pub(crate) mod generations;
+pub(crate) mod html_entities;
 pub(crate) mod lines;
 pub(crate) mod mask;
 pub(crate) mod native_paths;

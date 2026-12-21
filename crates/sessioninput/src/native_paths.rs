@@ -1,26 +1,16 @@
-use std::path::Path;
-
 use serde_json::Value;
 
-use crate::formats::{plain_name, valid_cline_id};
+use crate::formats::{go_ext, plain_name, valid_cline_id};
 use crate::session::{digest, str_at, Transcript};
 
 pub(crate) fn claw_scope(path: &str) -> String {
-    let p = Path::new(path);
-    if let Some(dir) = p.parent() {
-        if dir.file_name().and_then(|s| s.to_str()) == Some("sessions") {
-            if let Some(parent_dir) = dir.parent() {
-                if let Some(name) = parent_dir.file_name().and_then(|s| s.to_str()) {
-                    return name.to_string();
-                }
-            }
-        }
-        let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if base == "openclaw-agent.sqlite" || base == "qclaw-agent.sqlite" {
-            if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
-                return name.to_string();
-            }
-        }
+    let dir = fileidentity::dir_native(path);
+    if fileidentity::base_native(&dir) == "sessions" {
+        return fileidentity::base_native(&fileidentity::dir_native(&dir));
+    }
+    let base = fileidentity::base_native(path);
+    if base == "openclaw-agent.sqlite" || base == "qclaw-agent.sqlite" {
+        return fileidentity::base_native(&dir);
     }
     String::new()
 }
@@ -35,24 +25,18 @@ pub(crate) fn claw_id(path: &str, native: &str) -> String {
 }
 
 pub(crate) fn folder_at(path: &str, level: usize) -> String {
-    let mut cur = Path::new(path);
+    let mut cur = path.to_string();
     for _ in 0..level {
-        cur = cur.parent().unwrap_or_else(|| Path::new("."));
+        cur = fileidentity::dir_native(&cur);
     }
-    cur.file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cur.to_string_lossy().into_owned())
+    fileidentity::base_native(&cur)
 }
 
 pub(crate) fn native_line_id(format_id: &str, path: &str, root: &str) -> String {
     let name = plain_name(path);
-    let ext = Path::new(&name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
+    let ext = go_ext(&name);
     let stem = if !ext.is_empty() {
-        name.strip_suffix(&ext).unwrap_or(&name)
+        name.strip_suffix(ext).unwrap_or(&name)
     } else {
         name.as_str()
     };
@@ -65,11 +49,7 @@ pub(crate) fn native_line_id(format_id: &str, path: &str, root: &str) -> String 
                 let eff_root = if !root.is_empty() {
                     root.to_string()
                 } else {
-                    Path::new(path)
-                        .parent()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ".".to_string())
+                    fileidentity::dir_native(&fileidentity::dir_native(path))
                 };
                 let f1 = folder_at(path, 1);
                 format!(

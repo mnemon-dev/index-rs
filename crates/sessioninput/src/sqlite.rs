@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -9,10 +10,10 @@ use serde_json::Value;
 
 use crate::branches::{branches, Assignment, BranchNode};
 use crate::envelopes::user_request;
-use crate::formats::safe_base;
+use crate::formats::{go_ext, safe_base};
 use crate::native_paths::claw_id;
 use crate::read_engine::{
-    bounded_read, decode_bytes, decode_str, Scan, MAX_SNAPSHOT_BYTES,
+    bounded_read, decode_bytes, trim_go_space_bytes, Scan, MAX_SNAPSHOT_BYTES,
 };
 use crate::session::{
     emit, event_time, field, format_utc_rfc3339_nano, list, list_opt, role_of, stamp, stamp_str,
@@ -28,8 +29,8 @@ impl DbCell {
         &self.0
     }
 
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).unwrap_or("")
+    fn as_str(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.0)
     }
 
     fn is_empty(&self) -> bool {
@@ -83,7 +84,8 @@ struct ReaderDB<'a, 'conn> {
 }
 
 fn compressed_json(data: &[u8]) -> anyhow::Result<Value> {
-    let dec = zstd::stream::read::Decoder::new(data)?;
+    let mut dec = zstd::stream::read::Decoder::new(data)?;
+    dec.window_log_max(28)?;
     let raw = bounded_read(dec, MAX_SNAPSHOT_BYTES)?;
     decode_bytes(&raw)
 }
@@ -182,8 +184,10 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     return self.rows(
                         "SELECT conversation_id,parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL",
                         |s, v| {
-                            s.spawn_parents
-                                .insert(v[0].as_str().to_string(), v[1].as_str().to_string());
+                            s.spawn_parents.insert(
+                                v[0].as_str().into_owned(),
+                                v[1].as_str().into_owned(),
+                            );
                             Ok(())
                         },
                     );
@@ -209,7 +213,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     };
                     if str_at(&x, &["type"]) == "message" {
                         let m = field(&x, "message").unwrap_or(&Value::Null);
-                        let cid = claw_id(&s.path, v[0].as_str());
+                        let cid = claw_id(&s.path, &v[0].as_str());
                         let idx = s.stream_idx(&cid);
                         emit(
                             s.tr_mut(idx),
@@ -273,12 +277,14 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 "SELECT conversation_id,exchange_id,input,start_ts,output_status FROM ai_queries ORDER BY conversation_id,start_ts,id",
                 |s, v| {
                     let x = decode_bytes(v[2].as_bytes())?;
-                    let idx = s.stream_idx(v[0].as_str());
+                    let idx = s.stream_idx(&v[0].as_str());
                     let t = s.tr_mut(idx);
+                    let ex_id = v[1].as_str();
+                    let ts = stamp_str(&v[3].as_str());
                     for entry in list_opt(Some(&x)) {
                         let body = str_at(entry, &["Query.text"]);
                         if !body.is_empty() {
-                            t.say(v[1].as_str(), "user", &body, &stamp_str(v[3].as_str()));
+                            t.say(&ex_id, "user", &body, &ts);
                         }
                     }
                     if v[4].as_str().trim_matches('"') == "Completed" {
@@ -302,8 +308,8 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
         }
         if !lineage.is_empty() {
             self.rows(lineage, |s, v| {
-                let idx = s.stream_idx(v[0].as_str());
-                s.tr_mut(idx).link(v[1].as_str(), "subagent");
+                let idx = s.stream_idx(&v[0].as_str());
+                s.tr_mut(idx).link(&v[1].as_str(), "subagent");
                 Ok(())
             })?;
         }
@@ -322,13 +328,14 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 "SELECT session_id,id,role,timestamp,content,{finish},{calls} FROM messages ORDER BY session_id,timestamp,id"
             );
             return self.rows(&q, |s, v| {
-                let role = role_of(v[2].as_str());
+                let role_raw = v[2].as_str();
+                let role = role_of(&role_raw);
                 if role.is_empty() {
                     return Ok(());
                 }
-                let mut body = v[4].as_str().to_string();
-                if body.trim_start().starts_with('[') {
-                    if let Ok(parsed) = decode_str(&body) {
+                let mut body = v[4].as_str().into_owned();
+                if trim_go_space_bytes(v[4].as_bytes()).starts_with(b"[") {
+                    if let Ok(parsed) = decode_bytes(v[4].as_bytes()) {
                         let parts = list_opt(Some(&parsed));
                         if !parts.is_empty() && !str_at(&parts[0], &["type"]).is_empty() {
                             body = visible(Some(&parsed));
@@ -339,12 +346,12 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 let c_str = v[6].as_str();
                 let is_final = (f_str.is_empty() || f_str == "stop" || f_str == "end_turn")
                     && (c_str.is_empty() || c_str == "null" || c_str == "[]");
-                let idx = s.stream_idx(v[0].as_str());
+                let idx = s.stream_idx(&v[0].as_str());
                 s.tr_mut(idx).public(
-                    v[1].as_str(),
+                    &v[1].as_str(),
                     role,
                     &body,
-                    &stamp_str(v[3].as_str()),
+                    &stamp_str(&v[3].as_str()),
                     is_final,
                 );
                 Ok(())
@@ -359,7 +366,8 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             _ => "",
         };
         self.rows(q, |s, v| {
-            let mut role = role_of(v[2].as_str());
+            let role_raw = v[2].as_str();
+            let mut role = role_of(&role_raw);
             if role.is_empty() && id != "omnigent" {
                 return Ok(());
             }
@@ -389,9 +397,14 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 }
                 _ => visible(Some(&x)),
             };
-            let idx = s.stream_idx(v[0].as_str());
-            s.tr_mut(idx)
-                .public(v[1].as_str(), role, &body, &stamp_str(v[3].as_str()), true);
+            let idx = s.stream_idx(&v[0].as_str());
+            s.tr_mut(idx).public(
+                &v[1].as_str(),
+                role,
+                &body,
+                &stamp_str(&v[3].as_str()),
+                true,
+            );
             Ok(())
         })
     }
@@ -399,7 +412,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
     fn open_code(&mut self) -> anyhow::Result<()> {
         if self.column("session", "id") {
             self.rows("SELECT id FROM session", |s, v| {
-                let idx = s.stream_idx(v[0].as_str());
+                let idx = s.stream_idx(&v[0].as_str());
                 s.tr_mut(idx).identified = true;
                 Ok(())
             })?;
@@ -409,17 +422,18 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 "SELECT session_id,id,type,time_created,data FROM session_message ORDER BY session_id,seq",
                 |s, v| {
                     let x = decode_bytes(v[4].as_bytes())?;
-                    if v[2].as_str() == "assistant"
+                    let typ = v[2].as_str();
+                    if typ == "assistant"
                         && field(&x, "time.completed").is_none_or(|c| c.is_null())
                     {
                         return Ok(());
                     }
-                    let idx = s.stream_idx(v[0].as_str());
+                    let idx = s.stream_idx(&v[0].as_str());
                     s.tr_mut(idx).public(
-                        v[1].as_str(),
-                        role_of(v[2].as_str()),
+                        &v[1].as_str(),
+                        role_of(&typ),
                         &visible(val_at(&x, &["content", "text"])),
-                        &stamp_str(v[3].as_str()),
+                        &stamp_str(&v[3].as_str()),
                         str_at(&x, &["finish"]) != "tool-calls",
                     );
                     Ok(())
@@ -432,12 +446,12 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
              WHERE json_extract(p.data,'$.type')='text' AND coalesce(json_extract(p.data,'$.synthetic'),0)=0 AND coalesce(json_extract(p.data,'$.ignored'),0)=0 \
              GROUP BY m.session_id,m.id ORDER BY m.session_id,m.time_created,m.id",
             |s, v| {
-                let idx = s.stream_idx(v[0].as_str());
+                let idx = s.stream_idx(&v[0].as_str());
                 s.tr_mut(idx).public(
-                    v[1].as_str(),
-                    role_of(v[2].as_str()),
-                    v[4].as_str(),
-                    &stamp_str(v[3].as_str()),
+                    &v[1].as_str(),
+                    role_of(&v[2].as_str()),
+                    &v[4].as_str(),
+                    &stamp_str(&v[3].as_str()),
                     true,
                 );
                 Ok(())
@@ -459,7 +473,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             } else {
                 decode_bytes(v[1].as_bytes())?
             };
-            let idx = s.stream_idx(v[0].as_str());
+            let idx = s.stream_idx(&v[0].as_str());
             let t = s.tr_mut(idx);
             for e in list_opt(val_at(&x, &["messages", "history"])) {
                 match id.as_str() {
@@ -515,12 +529,17 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
     }
 
     fn cursor(&mut self) -> anyhow::Result<()> {
-        let mut stmt = self
-            .tx
-            .prepare("SELECT key,value FROM cursorDiskKV WHERE key LIKE 'composerData:%' ORDER BY key")?;
+        // Go modernc.org/sqlite builds with SQLITE_LIKE_DOESNT_MATCH_BLOBS, so BLOB keys are excluded.
+        let mut stmt = self.tx.prepare(
+            "SELECT key,value FROM cursorDiskKV WHERE typeof(key) != 'blob' AND key LIKE 'composerData:%' ORDER BY key",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
+            let key_bytes = value_ref_to_bytes(row.get_ref(0)?);
+            if key_bytes.len() > MAX_SNAPSHOT_BYTES {
+                anyhow::bail!("oversize database field");
+            }
+            let key = String::from_utf8_lossy(&key_bytes);
             let raw = value_ref_to_bytes(row.get_ref(1)?);
             if raw.len() > MAX_SNAPSHOT_BYTES {
                 anyhow::bail!("oversize database field");
@@ -568,7 +587,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
         self.rows(query, |s, v| {
             let mut x = decode_bytes(v[2].as_bytes())?;
             let sid = v[0].as_str();
-            if safe_base(sid) && !s.root.is_empty() {
+            if safe_base(&sid) && !s.root.is_empty() {
                 let dir = Path::new(&s.path)
                     .parent()
                     .unwrap_or_else(|| Path::new("."));
@@ -580,17 +599,17 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     return Ok(());
                 }
             }
-            let idx = s.stream_idx(sid);
+            let idx = s.stream_idx(&sid);
             let role = role_of(&str_at(&x, &["role", "source"]));
             if v[4].as_str() == "0" {
-                s.tr_mut(idx).retract(v[1].as_str(), role);
+                s.tr_mut(idx).retract(&v[1].as_str(), role);
                 return Ok(());
             }
             if event_time(&x).is_empty() {
                 if let Some(map) = x.as_object_mut() {
                     map.insert(
                         "timestamp".to_string(),
-                        Value::String(v[3].as_str().to_string()),
+                        Value::String(v[3].as_str().into_owned()),
                     );
                 }
             }
@@ -599,7 +618,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 &x,
                 &x,
                 role,
-                v[1].as_str(),
+                &v[1].as_str(),
                 val_at(&x, &["content", "message"]),
             );
             Ok(())
@@ -607,17 +626,12 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
     }
 
     fn antigravity(&mut self) -> anyhow::Result<()> {
-        let p = Path::new(&self.s.path);
-        let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let ext = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
+        let base = fileidentity::base_native(&self.s.path);
+        let ext = go_ext(&base);
         let sid = if !ext.is_empty() {
-            base.strip_suffix(&ext).unwrap_or(base)
+            base.strip_suffix(ext).unwrap_or(&base)
         } else {
-            base
+            base.as_str()
         }
         .to_string();
         let idx = self.s.stream_idx(&sid);
@@ -638,7 +652,8 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
         };
         self.rows(query, |s, v| {
             let b = v[2].as_bytes();
-            let (role, mut text) = match v[1].as_str() {
+            let step_kind = v[1].as_str();
+            let (role, mut text) = match step_kind.as_ref() {
                 "14" => ("user", proto_bytes(b, &[19, 3, 1])),
                 "15" => ("assistant", proto_bytes(b, &[20, 1])),
                 _ => return Ok(()),
@@ -655,7 +670,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 let created_at = antigravity_created_at(metadata, b);
                 let t = s.tr_mut(idx);
                 t.say_phase(
-                    v[0].as_str(),
+                    &v[0].as_str(),
                     role,
                     &user_request(txt_str),
                     &created_at,
@@ -697,10 +712,10 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     t.link(&a.parent, "fork");
                     if v[5].as_str() == "completed" && (graph[a.idx].enabled || a.owner != chat) {
                         t.public(
-                            v[1].as_str(),
-                            role_of(v[4].as_str()),
-                            v[7].as_str(),
-                            &stamp_str(v[6].as_str()),
+                            &v[1].as_str(),
+                            role_of(&v[4].as_str()),
+                            &v[7].as_str(),
+                            &stamp_str(&v[6].as_str()),
                             true,
                         );
                     }
@@ -717,15 +732,16 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                  FROM messages m JOIN chats h ON h.id=m.parent_chat_id \
                  WHERE coalesce(h.is_deleted,0)=0 ORDER BY m.parent_chat_id,m.created_at,m.id";
         self.rows(q, |s, v| {
-            if v[0].as_str() != cur_chat {
+            let c0 = v[0].as_str();
+            if c0 != cur_chat {
                 flush(s, &cur_chat, &graph, &batch_rows)?;
-                cur_chat = v[0].as_str().to_string();
+                cur_chat = c0.into_owned();
                 graph.clear();
                 batch_rows.clear();
             }
             graph.push(BranchNode {
-                key: v[1].as_str().to_string(),
-                parent: v[2].as_str().to_string(),
+                key: v[1].as_str().into_owned(),
+                parent: v[2].as_str().into_owned(),
                 user: false,
                 channel: false,
                 enabled: v[3].as_str() == "1",
@@ -741,18 +757,19 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             return Ok(());
         }
         self.rows("SELECT id,COALESCE(project_path,'') FROM threads", |s, v| {
-            let idx = s.stream_idx(v[0].as_str());
+            let idx = s.stream_idx(&v[0].as_str());
             let t = s.tr_mut(idx);
             t.identified = true;
             if !v[1].is_empty() && t.cwd.is_empty() {
-                t.cwd = v[1].as_str().to_string();
+                t.cwd = v[1].as_str().into_owned();
             }
             Ok(())
         })?;
         self.rows(
             "SELECT thread_id,seq,role,parts_json,ts FROM messages ORDER BY thread_id,seq",
             |s, v| {
-                let role = role_of(v[2].as_str());
+                let role_raw = v[2].as_str();
+                let role = role_of(&role_raw);
                 if role.is_empty() {
                     return Ok(());
                 }
@@ -772,12 +789,12 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 }
                 let body = texts.join("\n");
                 if !body.is_empty() {
-                    let idx = s.stream_idx(v[0].as_str());
+                    let idx = s.stream_idx(&v[0].as_str());
                     s.tr_mut(idx).public(
-                        v[1].as_str(),
+                        &v[1].as_str(),
                         role,
                         &body,
-                        &stamp_str(v[4].as_str()),
+                        &stamp_str(&v[4].as_str()),
                         true,
                     );
                 }
@@ -823,14 +840,15 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             "SELECT {thread_col},{id_col},{role_expr},{ts_expr},{body_col} FROM {table} ORDER BY {thread_col},{order_col}"
         );
         self.rows(&query, |s, v| {
-            let mut role = role_of(v[2].as_str());
-            let raw = v[4].as_str().trim();
-            if raw.is_empty() {
+            let role_raw = v[2].as_str();
+            let mut role = role_of(&role_raw);
+            let raw_bytes = trim_go_space_bytes(v[4].as_bytes());
+            if raw_bytes.is_empty() {
                 return Ok(());
             }
-            let mut body = raw.to_string();
-            if raw.starts_with('{') || raw.starts_with('[') {
-                if let Ok(parsed) = decode_str(raw) {
+            let mut body = String::from_utf8_lossy(raw_bytes).into_owned();
+            if raw_bytes.starts_with(b"{") || raw_bytes.starts_with(b"[") {
+                if let Ok(parsed) = decode_bytes(raw_bytes) {
                     if parsed.is_object() {
                         if role.is_empty() {
                             role = role_of(&str_at(&parsed, &["role", "sender"]));
@@ -871,9 +889,14 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             if role.is_empty() || body.trim().is_empty() {
                 return Ok(());
             }
-            let idx = s.stream_idx(v[0].as_str());
-            s.tr_mut(idx)
-                .public(v[1].as_str(), role, &body, &stamp_str(v[3].as_str()), true);
+            let idx = s.stream_idx(&v[0].as_str());
+            s.tr_mut(idx).public(
+                &v[1].as_str(),
+                role,
+                &body,
+                &stamp_str(&v[3].as_str()),
+                true,
+            );
             Ok(())
         })
     }

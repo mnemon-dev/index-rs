@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::envelopes::tag_body;
 use crate::formats::posix_base;
+use crate::html_entities::{lookup_entity1, lookup_entity2, LONGEST_ENTITY_WITHOUT_SEMICOLON};
 use crate::native_paths::native_line_id;
 use crate::read_engine::{bounded_read, decode_bytes, Scan, MAX_SNAPSHOT_BYTES};
 use crate::session::{
@@ -13,24 +14,81 @@ use crate::session::{
     str_at, string_value, visible,
 };
 
-fn is_local_zip_path(name: &str) -> bool {
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.starts_with('\\')
-        || name.contains('\0')
+/// Matches Go's `filepath.IsLocal(filepath.FromSlash(name))` 1:1.
+pub(crate) fn is_local_zip_path(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') {
+        return false;
+    }
+    #[cfg(not(windows))]
     {
-        return false;
-    }
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return false;
-    }
-    for seg in name.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if name.starts_with('/') {
             return false;
         }
+        let has_dots = name.split('/').any(|part| part == "." || part == "..");
+        let cleaned = if has_dots {
+            fileidentity::clean_posix(name)
+        } else {
+            name.to_string()
+        };
+        cleaned != ".." && !cleaned.starts_with("../")
     }
-    true
+    #[cfg(windows)]
+    {
+        if name.starts_with('/') || name.starts_with('\\') {
+            return false;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        let norm = name.replace('/', "\\");
+        let mut has_dots = false;
+        for part in norm.split('\\') {
+            if part == "." || part == ".." {
+                has_dots = true;
+            }
+            let stem = part.split(['.', ':']).next().unwrap_or(part);
+            if is_windows_reserved_name(stem) {
+                return false;
+            }
+        }
+        let cleaned = if has_dots {
+            fileidentity::clean_windows(&norm)
+        } else {
+            norm
+        };
+        cleaned != ".." && !cleaned.starts_with("..\\")
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 impl Scan {
@@ -680,12 +738,16 @@ fn is_void_html_tag(tag: &str) -> bool {
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
@@ -695,8 +757,342 @@ fn is_void_html_tag(tag: &str) -> bool {
     )
 }
 
-fn is_raw_text_html_tag(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "textarea" | "title")
+fn is_rcdata_html_tag(tag: &str) -> bool {
+    matches!(tag, "textarea" | "title")
+}
+
+fn is_rawtext_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript"
+    )
+}
+
+fn is_special_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "applet"
+            | "area"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "img"
+            | "input"
+            | "keygen"
+            | "li"
+            | "link"
+            | "listing"
+            | "main"
+            | "marquee"
+            | "menu"
+            | "meta"
+            | "nav"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "p"
+            | "param"
+            | "plaintext"
+            | "pre"
+            | "script"
+            | "section"
+            | "select"
+            | "source"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+            | "wbr"
+            | "xmp"
+    )
+}
+
+const HTML_WHITESPACE: &[char] = &[' ', '\t', '\r', '\n', '\x0c'];
+
+const QUIRKY_DOCTYPE_IDS: &[&str] = &[
+    "+//silmaril//dtd html pro v0r11 19970101//",
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+    "-//as//dtd html 3.0 aswedit + extensions//",
+    "-//ietf//dtd html 2.0 level 1//",
+    "-//ietf//dtd html 2.0 level 2//",
+    "-//ietf//dtd html 2.0 strict level 1//",
+    "-//ietf//dtd html 2.0 strict level 2//",
+    "-//ietf//dtd html 2.0 strict//",
+    "-//ietf//dtd html 2.0//",
+    "-//ietf//dtd html 2.1e//",
+    "-//ietf//dtd html 3.0//",
+    "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//",
+    "-//ietf//dtd html 3//",
+    "-//ietf//dtd html level 0//",
+    "-//ietf//dtd html level 1//",
+    "-//ietf//dtd html level 2//",
+    "-//ietf//dtd html level 3//",
+    "-//ietf//dtd html strict level 0//",
+    "-//ietf//dtd html strict level 1//",
+    "-//ietf//dtd html strict level 2//",
+    "-//ietf//dtd html strict level 3//",
+    "-//ietf//dtd html strict//",
+    "-//ietf//dtd html//",
+    "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//",
+    "-//microsoft//dtd internet explorer 2.0 html//",
+    "-//microsoft//dtd internet explorer 2.0 tables//",
+    "-//microsoft//dtd internet explorer 3.0 html strict//",
+    "-//microsoft//dtd internet explorer 3.0 html//",
+    "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//",
+    "-//netscape comm. corp.//dtd strict html//",
+    "-//o'reilly and associates//dtd html 2.0//",
+    "-//o'reilly and associates//dtd html extended 1.0//",
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+    "-//spyglass//dtd html 2.0 extended//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//sun microsystems corp.//dtd hotjava html//",
+    "-//sun microsystems corp.//dtd hotjava strict html//",
+    "-//w3c//dtd html 3 1995-03-24//",
+    "-//w3c//dtd html 3.2 draft//",
+    "-//w3c//dtd html 3.2 final//",
+    "-//w3c//dtd html 3.2//",
+    "-//w3c//dtd html 3.2s draft//",
+    "-//w3c//dtd html 4.0 frameset//",
+    "-//w3c//dtd html 4.0 transitional//",
+    "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//",
+    "-//w3c//dtd w3 html//",
+    "-//w3o//dtd w3 html 3.0//",
+    "-//webtechs//dtd mozilla html 2.0//",
+    "-//webtechs//dtd mozilla html//",
+];
+
+/// Exact port of `golang.org/x/net/html.parseDoctype` quirks-mode determination.
+fn parse_doctype_is_quirks(mut s: &str) -> bool {
+    let space = s.find(HTML_WHITESPACE).unwrap_or(s.len());
+    let name = &s[..space];
+    // Comparison to "html" is case-sensitive in golang.org/x/net/html/doctype.go:26.
+    let mut quirks = name != "html";
+    s = s[space..].trim_start_matches(HTML_WHITESPACE);
+    if s.len() < 6 {
+        return quirks || !s.is_empty();
+    }
+    if !s.is_char_boundary(6) {
+        return true;
+    }
+    let mut key = s[..6].to_ascii_lowercase();
+    s = &s[6..];
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    while key == "public" || key == "system" {
+        s = s.trim_start_matches(HTML_WHITESPACE);
+        if s.is_empty() {
+            break;
+        }
+        let quote = s.as_bytes()[0];
+        if quote != b'"' && quote != b'\'' {
+            break;
+        }
+        let qch = quote as char;
+        s = &s[1..];
+        let id = if let Some(q) = s.find(qch) {
+            let v = &s[..q];
+            s = &s[q + 1..];
+            v.to_string()
+        } else {
+            let v = s.to_string();
+            s = "";
+            v
+        };
+        attrs.push((key.clone(), id));
+        if key == "public" {
+            key = "system".to_string();
+        } else {
+            key.clear();
+        }
+    }
+    if !key.is_empty() || !s.is_empty() {
+        quirks = true;
+    } else if !attrs.is_empty() {
+        if attrs[0].0 == "public" {
+            let public = attrs[0].1.to_ascii_lowercase();
+            match public.as_str() {
+                "-//w3o//dtd w3 html strict 3.0//en//"
+                | "-/w3d/dtd html 4.0 transitional/en"
+                | "html" => {
+                    quirks = true;
+                }
+                _ => {
+                    if QUIRKY_DOCTYPE_IDS.iter().any(|q| public.starts_with(q)) {
+                        quirks = true;
+                    }
+                }
+            }
+            if attrs.len() == 1
+                && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                    || public.starts_with("-//w3c//dtd html 4.01 transitional//"))
+            {
+                quirks = true;
+            }
+        }
+        if let Some(last) = attrs.last() {
+            if last.0 == "system"
+                && last
+                    .1
+                    .eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
+            {
+                quirks = true;
+            }
+        }
+    }
+    quirks
+}
+
+fn convert_html_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Scans past an HTML5 comment body starting right after `"<!--"` (`golang.org/x/net/html.readComment`).
+fn scan_html_comment_end(bytes: &[u8], after_open: usize) -> usize {
+    let mut dash_count = 0usize;
+    let mut beginning = true;
+    let mut i = after_open;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        match c {
+            b'-' => {
+                dash_count += 1;
+                continue;
+            }
+            b'>' => {
+                if dash_count >= 2 || beginning {
+                    return i;
+                }
+            }
+            b'!' => {
+                if dash_count >= 2 {
+                    if i >= bytes.len() {
+                        return bytes.len();
+                    }
+                    let c2 = bytes[i];
+                    i += 1;
+                    if c2 == b'>' {
+                        return i;
+                    } else if c2 == b'-' {
+                        dash_count = 1;
+                        beginning = false;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        dash_count = 0;
+        beginning = false;
+    }
+    bytes.len()
+}
+
+fn find_raw_end_tag(bytes: &[u8], start: usize, tag_lower: &[u8]) -> (usize, usize) {
+    let mut i = start;
+    let pat_len = 2 + tag_lower.len();
+    while i + pat_len <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut matched = true;
+            for k in 0..tag_lower.len() {
+                if bytes[i + 2 + k].to_ascii_lowercase() != tag_lower[k] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let after = i + pat_len;
+                if after < bytes.len()
+                    && matches!(
+                        bytes[after],
+                        b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'/'
+                    )
+                {
+                    let mut close = after;
+                    while close < bytes.len() && bytes[close] != b'>' {
+                        close += 1;
+                    }
+                    let next_pos = if close < bytes.len() {
+                        close + 1
+                    } else {
+                        bytes.len()
+                    };
+                    return (i, next_pos);
+                }
+            }
+        }
+        i += 1;
+    }
+    (bytes.len(), bytes.len())
 }
 
 fn parse_html_doc(src: &str) -> HtmlNode {
@@ -704,17 +1100,23 @@ fn parse_html_doc(src: &str) -> HtmlNode {
         tag: String,
         classes: Vec<String>,
         children: Vec<HtmlNode>,
+        had_child: bool,
     }
     let mut stack = vec![Frame {
         tag: "#document".to_string(),
         classes: Vec::new(),
         children: Vec::new(),
+        had_child: false,
     }];
+    let mut initial_mode = true;
+    let mut quirks = false;
 
     let pop_frame = |stack: &mut Vec<Frame>| {
         if stack.len() > 1 {
             let f = stack.pop().unwrap();
-            stack.last_mut().unwrap().children.push(HtmlNode::Element {
+            let parent = stack.last_mut().unwrap();
+            parent.had_child = true;
+            parent.children.push(HtmlNode::Element {
                 tag: f.tag,
                 classes: f.classes,
                 children: f.children,
@@ -730,29 +1132,77 @@ fn parse_html_doc(src: &str) -> HtmlNode {
                 .find('<')
                 .map(|i| pos + i)
                 .unwrap_or(bytes.len());
-            let decoded = decode_html_entities(&src[pos..next_lt]);
-            if !decoded.is_empty() {
-                stack
-                    .last_mut()
-                    .unwrap()
-                    .children
-                    .push(HtmlNode::Text(decoded));
-            }
+            let norm = convert_html_newlines(&src[pos..next_lt]);
+            let mut decoded = decode_html_entities(&norm, false);
             pos = next_lt;
+
+            if initial_mode {
+                let trimmed = decoded.trim_start_matches(HTML_WHITESPACE);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                quirks = true;
+                initial_mode = false;
+                decoded = trimmed.to_string();
+            }
+
+            {
+                let top = stack.last_mut().unwrap();
+                if !top.had_child && matches!(top.tag.as_str(), "pre" | "listing") {
+                    if let Some(rest) = decoded.strip_prefix('\n') {
+                        decoded = rest.to_string();
+                    }
+                }
+                decoded = decoded.replace('\0', "");
+                if !decoded.is_empty() {
+                    top.had_child = true;
+                    top.children.push(HtmlNode::Text(decoded));
+                }
+            }
             continue;
         }
 
         // Comment <!-- ... -->
         if src[pos..].starts_with("<!--") {
-            if let Some(end) = src[pos + 4..].find("-->") {
-                pos = pos + 4 + end + 3;
-            } else {
-                break;
+            pos = scan_html_comment_end(bytes, pos + 4);
+            if !initial_mode {
+                stack.last_mut().unwrap().had_child = true;
             }
             continue;
         }
-        // Declaration <! ... > or PI <? ... >
+        // Markup declaration <!DOCTYPE ...> or bogus comment <! ... > or PI <? ... >
         if pos + 1 < bytes.len() && (bytes[pos + 1] == b'!' || bytes[pos + 1] == b'?') {
+            if bytes[pos + 1] == b'!'
+                && pos + 9 <= bytes.len()
+                && src[pos + 2..pos + 9].eq_ignore_ascii_case("DOCTYPE")
+            {
+                let mut p = pos + 9;
+                while p < bytes.len()
+                    && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
+                {
+                    p += 1;
+                }
+                let dt_end = src[p..]
+                    .find('>')
+                    .map(|rel| p + rel)
+                    .unwrap_or(bytes.len());
+                let raw_dt = &src[p..dt_end];
+                pos = if dt_end < bytes.len() {
+                    dt_end + 1
+                } else {
+                    bytes.len()
+                };
+                if initial_mode {
+                    let dt_norm = convert_html_newlines(raw_dt).replace('\0', "\u{FFFD}");
+                    let dt_unesc = decode_html_entities(&dt_norm, false);
+                    quirks = parse_doctype_is_quirks(&dt_unesc);
+                    initial_mode = false;
+                }
+                continue;
+            }
+            if !initial_mode {
+                stack.last_mut().unwrap().had_child = true;
+            }
             if let Some(end) = src[pos + 2..].find('>') {
                 pos = pos + 2 + end + 1;
             } else {
@@ -762,17 +1212,73 @@ fn parse_html_doc(src: &str) -> HtmlNode {
         }
         // End tag </tag>
         if pos + 2 < bytes.len() && bytes[pos + 1] == b'/' {
-            let Some((end_pos, raw_tag, _, _)) = scan_html_tag(src, pos + 2) else {
-                stack
-                    .last_mut()
-                    .unwrap()
-                    .children
-                    .push(HtmlNode::Text("<".to_string()));
-                pos += 1;
+            if bytes[pos + 2] == b'>' {
+                // "</>" is treated as an empty comment token in x/net/html/token.go:1112
+                pos += 3;
+                if !initial_mode {
+                    stack.last_mut().unwrap().had_child = true;
+                }
                 continue;
+            }
+            if !bytes[pos + 2].is_ascii_alphabetic() {
+                // "</..." non-alpha is a bogus comment up to '>' in x/net/html/token.go:1128
+                if !initial_mode {
+                    stack.last_mut().unwrap().had_child = true;
+                }
+                if let Some(end) = src[pos + 2..].find('>') {
+                    pos = pos + 2 + end + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            let Some((end_pos, raw_tag, _, _)) = scan_html_tag(src, pos + 2) else {
+                break;
             };
+            if initial_mode {
+                quirks = true;
+                initial_mode = false;
+            }
             pos = end_pos;
-            let tag = raw_tag.to_ascii_lowercase();
+            let tag = raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase();
+            if tag == "br" {
+                let top = stack.last_mut().unwrap();
+                top.had_child = true;
+                top.children.push(HtmlNode::Element {
+                    tag,
+                    classes: Vec::new(),
+                    children: Vec::new(),
+                });
+                continue;
+            }
+            if tag == "p" {
+                if let Some(p_idx) = find_p_in_button_scope(&stack, |f| f.tag.as_str()) {
+                    while stack.len() > p_idx {
+                        pop_frame(&mut stack);
+                    }
+                } else {
+                    let top = stack.last_mut().unwrap();
+                    top.had_child = true;
+                    top.children.push(HtmlNode::Element {
+                        tag,
+                        classes: Vec::new(),
+                        children: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                if let Some(match_idx) = stack[1..]
+                    .iter()
+                    .rposition(|f| matches!(f.tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+                {
+                    let target_len = match_idx + 1;
+                    while stack.len() > target_len {
+                        pop_frame(&mut stack);
+                    }
+                }
+                continue;
+            }
             if let Some(match_idx) = stack[1..].iter().rposition(|f| f.tag == tag) {
                 let target_len = match_idx + 1;
                 while stack.len() > target_len {
@@ -785,61 +1291,142 @@ fn parse_html_doc(src: &str) -> HtmlNode {
         if pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_alphabetic() {
             let Some((end_pos, raw_tag, classes, self_closing)) = scan_html_tag(src, pos + 1)
             else {
-                stack
-                    .last_mut()
-                    .unwrap()
-                    .children
-                    .push(HtmlNode::Text("<".to_string()));
-                pos += 1;
-                continue;
+                break;
             };
+            if initial_mode {
+                quirks = true;
+                initial_mode = false;
+            }
             pos = end_pos;
-            let tag = raw_tag.to_ascii_lowercase();
-            // Auto-close open <p> when block element opens, matching HTML5 tree construction
-            if matches!(
-                tag.as_str(),
-                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "pre"
-            ) && stack.last().unwrap().tag == "p"
+            let mut tag = raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase();
+            if tag == "image" {
+                tag = "img".to_string();
+            }
+
+            // Sibling auto-closing for <li>, <dd>/<dt>, and table cells/rows
+            if tag == "li" {
+                for i in (1..stack.len()).rev() {
+                    let st = stack[i].tag.as_str();
+                    if st == "li" {
+                        while stack.len() > i {
+                            pop_frame(&mut stack);
+                        }
+                        break;
+                    }
+                    if matches!(st, "address" | "div" | "p") || !is_special_html_element(st) {
+                        continue;
+                    }
+                    break;
+                }
+            } else if tag == "dd" || tag == "dt" {
+                for i in (1..stack.len()).rev() {
+                    let st = stack[i].tag.as_str();
+                    if st == "dd" || st == "dt" {
+                        while stack.len() > i {
+                            pop_frame(&mut stack);
+                        }
+                        break;
+                    }
+                    if matches!(st, "address" | "div" | "p") || !is_special_html_element(st) {
+                        continue;
+                    }
+                    break;
+                }
+            } else if tag == "td" || tag == "th" {
+                for i in (1..stack.len()).rev() {
+                    let st = stack[i].tag.as_str();
+                    if st == "td" || st == "th" {
+                        while stack.len() > i {
+                            pop_frame(&mut stack);
+                        }
+                        break;
+                    }
+                    if matches!(st, "table" | "tr" | "tbody" | "thead" | "tfoot" | "template" | "html") {
+                        break;
+                    }
+                }
+            } else if tag == "tr" {
+                for i in (1..stack.len()).rev() {
+                    let st = stack[i].tag.as_str();
+                    if st == "tr" {
+                        while stack.len() > i {
+                            pop_frame(&mut stack);
+                        }
+                        break;
+                    }
+                    if matches!(st, "table" | "tbody" | "thead" | "tfoot" | "template" | "html") {
+                        break;
+                    }
+                }
+            }
+
+            // Auto-close open <p> in button scope when any HTML5 <p>-closing block element opens
+            // (with <table> gated on !quirks per golang.org/x/net/html/parse.go:1034).
+            let should_close_p = if tag == "table" {
+                !quirks
+            } else {
+                closes_open_p_tag(&tag)
+            };
+            if should_close_p {
+                if let Some(p_idx) = find_p_in_button_scope(&stack, |f| f.tag.as_str()) {
+                    while stack.len() > p_idx {
+                        pop_frame(&mut stack);
+                    }
+                }
+            }
+            if matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && matches!(
+                    stack.last().unwrap().tag.as_str(),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                )
             {
                 pop_frame(&mut stack);
             }
-            if tag == "li" && stack.last().unwrap().tag == "li" {
-                pop_frame(&mut stack);
-            }
-            if is_void_html_tag(&tag) || self_closing {
-                stack.last_mut().unwrap().children.push(HtmlNode::Element {
+
+            if is_void_html_tag(&tag) || (self_closing && matches!(tag.as_str(), "math" | "svg")) {
+                let top = stack.last_mut().unwrap();
+                top.had_child = true;
+                top.children.push(HtmlNode::Element {
                     tag,
                     classes,
                     children: Vec::new(),
                 });
                 continue;
             }
-            if is_raw_text_html_tag(&tag) {
-                let close_pat = format!("</{tag}");
-                let mut raw_end = bytes.len();
-                let mut next_pos = bytes.len();
-                let mut search = pos;
-                while let Some(rel) = src[search..].to_ascii_lowercase().find(&close_pat) {
-                    let cand = search + rel;
-                    let after = cand + close_pat.len();
-                    if after < bytes.len()
-                        && matches!(bytes[after], b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
-                    {
-                        raw_end = cand;
-                        next_pos = src[after..]
-                            .find('>')
-                            .map(|g| after + g + 1)
-                            .unwrap_or(bytes.len());
-                        break;
-                    }
-                    search = cand + 2;
-                }
-                let raw_content = &src[pos..raw_end];
+            if tag == "plaintext" {
+                let text = convert_html_newlines(&src[pos..]).replace('\0', "\u{FFFD}");
                 let mut children = Vec::new();
-                if !raw_content.is_empty() {
-                    children.push(HtmlNode::Text(raw_content.to_string()));
+                if !text.is_empty() {
+                    children.push(HtmlNode::Text(text));
                 }
-                stack.last_mut().unwrap().children.push(HtmlNode::Element {
+                let top = stack.last_mut().unwrap();
+                top.had_child = true;
+                top.children.push(HtmlNode::Element {
+                    tag,
+                    classes,
+                    children,
+                });
+                break;
+            }
+            if is_rcdata_html_tag(&tag) || is_rawtext_html_tag(&tag) {
+                let (raw_end, next_pos) = find_raw_end_tag(bytes, pos, tag.as_bytes());
+                let raw_content = &src[pos..raw_end];
+                let mut text = convert_html_newlines(raw_content).replace('\0', "\u{FFFD}");
+                if is_rcdata_html_tag(&tag) {
+                    text = decode_html_entities(&text, false);
+                }
+                if tag == "textarea" {
+                    if let Some(rest) = text.strip_prefix('\n') {
+                        text = rest.to_string();
+                    }
+                }
+                let mut children = Vec::new();
+                if !text.is_empty() {
+                    children.push(HtmlNode::Text(text));
+                }
+                let top = stack.last_mut().unwrap();
+                top.had_child = true;
+                top.children.push(HtmlNode::Element {
                     tag,
                     classes,
                     children,
@@ -851,14 +1438,17 @@ fn parse_html_doc(src: &str) -> HtmlNode {
                 tag,
                 classes,
                 children: Vec::new(),
+                had_child: false,
             });
             continue;
         }
-        stack
-            .last_mut()
-            .unwrap()
-            .children
-            .push(HtmlNode::Text("<".to_string()));
+        if initial_mode {
+            quirks = true;
+            initial_mode = false;
+        }
+        let top = stack.last_mut().unwrap();
+        top.had_child = true;
+        top.children.push(HtmlNode::Text("<".to_string()));
         pos += 1;
     }
 
@@ -915,7 +1505,7 @@ fn scan_html_tag(src: &str, start: usize) -> Option<(usize, &str, Vec<String>, b
         {
             i += 1;
         }
-        let attr_name = &src[attr_start..i];
+        let attr_name = src[attr_start..i].replace('\0', "\u{FFFD}");
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -932,7 +1522,8 @@ fn scan_html_tag(src: &str, start: usize) -> Option<(usize, &str, Vec<String>, b
                 while i < bytes.len() && bytes[i] != q {
                     i += 1;
                 }
-                attr_val = decode_html_entities(&src[v_start..i]);
+                let raw_val = convert_html_newlines(&src[v_start..i]).replace('\0', "\u{FFFD}");
+                attr_val = decode_html_entities(&raw_val, true);
                 if i < bytes.len() {
                     i += 1;
                 }
@@ -941,7 +1532,8 @@ fn scan_html_tag(src: &str, start: usize) -> Option<(usize, &str, Vec<String>, b
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                     i += 1;
                 }
-                attr_val = decode_html_entities(&src[v_start..i]);
+                let raw_val = convert_html_newlines(&src[v_start..i]).replace('\0', "\u{FFFD}");
+                attr_val = decode_html_entities(&raw_val, true);
             }
         }
         if attr_name.eq_ignore_ascii_case("class") {
@@ -953,74 +1545,206 @@ fn scan_html_tag(src: &str, start: usize) -> Option<(usize, &str, Vec<String>, b
     None
 }
 
-fn decode_html_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rem = s;
-    while let Some(amp) = rem.find('&') {
-        out.push_str(&rem[..amp]);
-        let after = &rem[amp + 1..];
-        let max_scan = after.len().min(32);
-        if let Some(semi) = after[..max_scan].find(';') {
-            let entity = &after[..semi];
-            if let Some(ch_str) = resolve_html_entity(entity) {
-                out.push_str(&ch_str);
-                rem = &after[semi + 1..];
-                continue;
-            }
-        }
-        // Also support legacy &nbsp without trailing semicolon if followed by non-alnum
-        if after.starts_with("nbsp")
-            && after
-                .as_bytes()
-                .get(4)
-                .is_none_or(|b| !b.is_ascii_alphanumeric())
-        {
-            out.push('\u{00a0}');
-            rem = &after[4..];
-            continue;
-        }
-        out.push('&');
-        rem = after;
-    }
-    out.push_str(rem);
-    out
+fn closes_open_p_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "plaintext"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
+            | "ul"
+            | "xmp"
+    )
 }
 
-fn resolve_html_entity(entity: &str) -> Option<String> {
-    if let Some(num) = entity.strip_prefix('#') {
-        let code = if let Some(hex_str) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-            u32::from_str_radix(hex_str, 16).ok()?
-        } else {
-            num.parse::<u32>().ok()?
-        };
-        let ch = if code == 0 {
-            '\u{fffd}'
-        } else {
-            char::from_u32(code).unwrap_or('\u{fffd}')
-        };
-        return Some(ch.to_string());
+fn find_p_in_button_scope<T, F>(stack: &[T], tag_of: F) -> Option<usize>
+where
+    F: Fn(&T) -> &str,
+{
+    for (idx, frame) in stack.iter().enumerate().rev() {
+        if idx == 0 {
+            break;
+        }
+        let tag = tag_of(frame);
+        if tag == "p" {
+            return Some(idx);
+        }
+        if matches!(
+            tag,
+            "applet"
+                | "caption"
+                | "html"
+                | "table"
+                | "td"
+                | "th"
+                | "marquee"
+                | "object"
+                | "template"
+                | "button"
+        ) {
+            return None;
+        }
     }
-    let s = match entity {
-        "amp" | "AMP" => "&",
-        "lt" | "LT" => "<",
-        "gt" | "GT" => ">",
-        "quot" | "QUOT" => "\"",
-        "apos" | "#39" => "'",
-        "nbsp" | "NBSP" => "\u{00a0}",
-        "ndash" => "\u{2013}",
-        "mdash" => "\u{2014}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "ldquo" => "\u{201c}",
-        "rdquo" => "\u{201d}",
-        "hellip" => "\u{2026}",
-        "copy" => "\u{00a9}",
-        "reg" => "\u{00ae}",
-        "trade" => "\u{2122}",
-        _ => return None,
+    None
+}
+
+const HTML5_WINDOWS_1252_REPLACEMENTS: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Exact port of `golang.org/x/net/html.unescapeEntity(s, attribute)`.
+fn unescape_html_entity_at(s: &str, attribute: bool) -> (char, Option<char>, usize) {
+    let b = s.as_bytes();
+    if b.len() <= 1 {
+        return ('&', None, 1);
+    }
+    let mut i = 1usize;
+    if b[i] == b'#' {
+        if b.len() <= 2 {
+            return ('&', None, 1);
+        }
+        i += 1;
+        let mut is_hex = false;
+        if b[i] == b'x' || b[i] == b'X' {
+            is_hex = true;
+            i += 1;
+        }
+        let i0 = i;
+        let mut x: u32 = 0;
+        while i < b.len() {
+            let c = b[i];
+            let (mult, d) = if is_hex {
+                if c.is_ascii_digit() {
+                    (16u32, (c - b'0') as u32)
+                } else if (b'a'..=b'f').contains(&c) {
+                    (16u32, (c - b'a' + 10) as u32)
+                } else if (b'A'..=b'F').contains(&c) {
+                    (16u32, (c - b'A' + 10) as u32)
+                } else {
+                    break;
+                }
+            } else if c.is_ascii_digit() {
+                (10u32, (c - b'0') as u32)
+            } else {
+                break;
+            };
+            if x <= 0x10FFFF {
+                x = x.saturating_mul(mult).saturating_add(d);
+            }
+            i += 1;
+        }
+        if i == i0 {
+            return ('&', None, 1);
+        }
+        if i < b.len() && b[i] == b';' {
+            i += 1;
+        }
+        let ch = if (0x80..=0x9F).contains(&x) {
+            HTML5_WINDOWS_1252_REPLACEMENTS[(x - 0x80) as usize]
+        } else if x == 0 || (0xD800..=0xDFFF).contains(&x) || x > 0x10FFFF {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(x).unwrap_or('\u{FFFD}')
+        };
+        return (ch, None, i);
+    }
+
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c.is_ascii_alphanumeric() {
+            continue;
+        }
+        if c != b';' {
+            i -= 1;
+        }
+        break;
+    }
+
+    let entity_name = &s[1..i];
+    if !entity_name.is_empty() {
+        if attribute && !entity_name.ends_with(';') && b.len() > i && b[i] == b'=' {
+            // Do not consume legacy semicolon-less entity before `=` in attributes
+        } else if let Some(c1) = lookup_entity1(entity_name) {
+            return (c1, None, i);
+        } else if let Some((c1, c2)) = lookup_entity2(entity_name) {
+            return (c1, Some(c2), i);
+        } else if !attribute {
+            let max_len = entity_name
+                .len()
+                .saturating_sub(1)
+                .min(LONGEST_ENTITY_WITHOUT_SEMICOLON);
+            for j in (2..=max_len).rev() {
+                if let Some(c1) = lookup_entity1(&entity_name[..j]) {
+                    return (c1, None, j + 1);
+                }
+            }
+        }
+    }
+    ('&', None, 1)
+}
+
+pub(crate) fn decode_html_entities(s: &str, attribute: bool) -> String {
+    let Some(first_amp) = s.find('&') else {
+        return s.to_string();
     };
-    Some(s.to_string())
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_amp]);
+    let mut pos = first_amp;
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos] != b'&' {
+            let next = s[pos..]
+                .find('&')
+                .map(|rel| pos + rel)
+                .unwrap_or(bytes.len());
+            out.push_str(&s[pos..next]);
+            pos = next;
+            continue;
+        }
+        let (c1, c2, consumed) = unescape_html_entity_at(&s[pos..], attribute);
+        out.push(c1);
+        if let Some(second) = c2 {
+            out.push(second);
+        }
+        pos += consumed;
+    }
+    out
 }

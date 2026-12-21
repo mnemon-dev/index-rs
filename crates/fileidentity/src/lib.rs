@@ -258,24 +258,66 @@ pub fn clean_native(p: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn clean_windows(p: &str) -> String {
+/// Lexically extracts the last path element identically to Go's `path.Base`.
+pub fn base_posix(p: &str) -> String {
     if p.is_empty() {
         return ".".to_string();
     }
-    let norm = p.replace('/', "\\");
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(idx) => trimmed[idx + 1..].to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Lexically extracts the parent directory identically to Go's `path.Dir`.
+pub fn dir_posix(p: &str) -> String {
+    match p.rfind('/') {
+        Some(idx) => {
+            let head = &p[..idx];
+            clean_posix(if head.is_empty() { "/" } else { head })
+        }
+        None => ".".to_string(),
+    }
+}
+
+pub fn base_native(p: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        base_posix(p)
+    }
+    #[cfg(windows)]
+    {
+        base_windows(p)
+    }
+}
+
+pub fn dir_native(p: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        dir_posix(p)
+    }
+    #[cfg(windows)]
+    {
+        dir_windows(p)
+    }
+}
+
+fn windows_vol_len(norm: &str) -> usize {
     let bytes = norm.as_bytes();
-    let mut vol_len = 0usize;
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        vol_len = 2;
-    } else if norm.starts_with("\\\\") {
-        // UNC \\server\share
+        return 2;
+    }
+    if norm.starts_with("\\\\") {
         let rest = &norm[2..];
         if let Some(idx1) = rest.find('\\') {
             if idx1 > 0 {
                 let after_server = &rest[idx1 + 1..];
                 if !after_server.is_empty() && !after_server.starts_with('\\') {
-                    vol_len = match after_server.find('\\') {
+                    return match after_server.find('\\') {
                         Some(idx2) => 2 + idx1 + 1 + idx2,
                         None => norm.len(),
                     };
@@ -283,6 +325,44 @@ fn clean_windows(p: &str) -> String {
             }
         }
     }
+    0
+}
+
+pub fn base_windows(p: &str) -> String {
+    if p.is_empty() {
+        return ".".to_string();
+    }
+    let norm = p.replace('/', "\\");
+    let vol_len = windows_vol_len(&norm);
+    let tail = norm[vol_len..].trim_end_matches('\\');
+    if tail.is_empty() {
+        return "\\".to_string();
+    }
+    match tail.rfind('\\') {
+        Some(idx) => tail[idx + 1..].to_string(),
+        None => tail.to_string(),
+    }
+}
+
+pub fn dir_windows(p: &str) -> String {
+    let norm = p.replace('/', "\\");
+    let vol_len = windows_vol_len(&norm);
+    let vol = &norm[..vol_len];
+    let tail = &norm[vol_len..];
+    let dir_tail = match tail.rfind('\\') {
+        Some(idx) => &tail[..idx + 1],
+        None => "",
+    };
+    clean_windows(&format!("{vol}{dir_tail}"))
+}
+
+/// Lexically cleans a Windows path identically to Go's `filepath.Clean`.
+pub fn clean_windows(p: &str) -> String {
+    if p.is_empty() {
+        return ".".to_string();
+    }
+    let norm = p.replace('/', "\\");
+    let vol_len = windows_vol_len(&norm);
     let vol = &norm[..vol_len];
     let tail = &norm[vol_len..];
     let rooted = tail.starts_with('\\');
@@ -311,6 +391,9 @@ fn clean_windows(p: &str) -> String {
     if stack.is_empty() {
         if out.is_empty() {
             return ".".to_string();
+        }
+        if vol_len == 2 && !rooted {
+            out.push('.');
         }
         return out;
     }
@@ -361,6 +444,21 @@ mod tests {
         assert_eq!(clean_posix("///a/b/../c/./d/"), "/a/c/d");
         assert_eq!(clean_posix("../a/../b"), "../b");
         assert_eq!(clean_posix("/../a"), "/a");
+        assert_eq!(base_posix(".."), "..");
+        assert_eq!(dir_posix("/"), "/");
+        assert_eq!(dir_posix("README.md"), ".");
+    }
+
+    #[test]
+    fn test_clean_windows() {
+        assert_eq!(clean_windows(""), ".");
+        assert_eq!(clean_windows("C:"), "C:.");
+        assert_eq!(clean_windows(r"C:a\.."), "C:.");
+        assert_eq!(clean_windows(r"C:\"), r"C:\");
+        assert_eq!(clean_windows(r"C:\a\.."), r"C:\");
+        assert_eq!(clean_windows(r"C:a\b\..\c"), r"C:a\c");
+        assert_eq!(clean_windows(r"\\server\share"), r"\\server\share\");
+        assert_eq!(clean_windows(r"\\server\share\a\.."), r"\\server\share\");
     }
 
     #[test]

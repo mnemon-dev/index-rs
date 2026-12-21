@@ -57,10 +57,8 @@ impl Format {
 
     pub fn matches(&self, file: &str) -> bool {
         let slash = to_slash(file);
-        let trimmed = slash
-            .strip_suffix(".zst")
-            .unwrap_or(&slash);
-        let trimmed = trimmed.strip_suffix(".zstd").unwrap_or(trimmed);
+        let trimmed = slash.strip_suffix(".zstd").unwrap_or(&slash);
+        let trimmed = trimmed.strip_suffix(".zst").unwrap_or(trimmed);
         let base = posix_base(trimmed);
 
         if self.id == "cline"
@@ -166,13 +164,27 @@ pub(crate) fn posix_dir(p: &str) -> &str {
 }
 
 pub(crate) fn plain_name(path: &str) -> String {
-    let base = Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| posix_base(path).to_string());
-    let s = base.strip_suffix(".zst").unwrap_or(&base);
-    let s = s.strip_suffix(".zstd").unwrap_or(s);
+    let base = fileidentity::base_native(path);
+    let s = base.strip_suffix(".zstd").unwrap_or(&base);
+    let s = s.strip_suffix(".zst").unwrap_or(s);
     s.to_string()
+}
+
+/// Extracts a filename extension identically to Go's `filepath.Ext` (e.g. `".jsonl"` -> `".jsonl"`).
+pub(crate) fn go_ext(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let c = bytes[i];
+        if c == b'/' || c == std::path::MAIN_SEPARATOR as u8 {
+            return "";
+        }
+        if c == b'.' {
+            return &path[i..];
+        }
+    }
+    ""
 }
 
 pub(crate) fn safe_base(id: &str) -> bool {

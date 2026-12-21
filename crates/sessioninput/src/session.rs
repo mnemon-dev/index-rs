@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -385,10 +384,9 @@ impl Transcript {
         let mut project_name = self.project_name.clone();
         if project_name.is_empty() && !self.cwd.is_empty() {
             let cleaned = fileidentity::clean_native(&self.cwd);
-            if let Some(base) = Path::new(&cleaned).file_name().and_then(|s| s.to_str()) {
-                if !base.is_empty() && base != "." && base != std::path::MAIN_SEPARATOR_STR {
-                    project_name = base.to_string();
-                }
+            let base = fileidentity::base_native(&cleaned);
+            if !base.is_empty() && base != "." && base != std::path::MAIN_SEPARATOR_STR {
+                project_name = base;
             }
         }
         let summary = self.summary(format);
@@ -828,6 +826,112 @@ pub(crate) fn stamp(v: Option<&Value>) -> String {
     stamp_str(&s)
 }
 
+fn parse_go_timestamp_layouts(s: &str) -> Option<DateTime<Utc>> {
+    // Matches Go's three layouts in session.go:
+    // 1. time.RFC3339Nano ("2006-01-02T15:04:05.999999999Z07:00")
+    // 2. "2006-01-02T15:04:05.999999999"
+    // 3. "2006-01-02 15:04:05.999999999"
+    let b = s.as_bytes();
+    if b.len() < 18 {
+        return None;
+    }
+    if !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || b[4] != b'-'
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+        || b[7] != b'-'
+        || !b[8..10].iter().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let sep = b[10];
+    if sep != b'T' && sep != b' ' {
+        return None;
+    }
+    // stdHour ("15") in Go time.Parse accepts 1 or 2 digits (0..=23)
+    let mut pos = 11usize;
+    let hr_start = pos;
+    while pos < b.len() && pos - hr_start < 2 && b[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == hr_start {
+        return None;
+    }
+    let hour: u32 = s[hr_start..pos].parse().ok()?;
+    if hour > 23 {
+        return None;
+    }
+    if pos + 6 > b.len()
+        || b[pos] != b':'
+        || !b[pos + 1..pos + 3].iter().all(|c| c.is_ascii_digit())
+        || b[pos + 3] != b':'
+        || !b[pos + 4..pos + 6].iter().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let minute: u32 = s[pos + 1..pos + 3].parse().ok()?;
+    let second: u32 = s[pos + 4..pos + 6].parse().ok()?;
+    if minute > 59 || second > 59 {
+        return None;
+    }
+    pos += 6;
+
+    let mut nanos: u32 = 0;
+    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 {
+            return None;
+        }
+        // Go time.parseNanoseconds accepts >= 1 fractional digits and truncates after 9 digits.
+        let keep = frac_len.min(9);
+        let padded = format!("{:0<9}", &s[frac_start..frac_start + keep]);
+        nanos = padded.parse().ok()?;
+    }
+
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)?;
+    let ndt = NaiveDateTime::new(date, time);
+
+    if pos == b.len() {
+        // Matches "2006-01-02T15:04:05.999999999" or "2006-01-02 15:04:05.999999999"
+        return Some(ndt.and_utc());
+    }
+    if sep != b'T' {
+        // Space separator layout has no timezone component
+        return None;
+    }
+    // RFC3339Nano timezone: 'Z' or ('+'|'-')HH:MM with Go's hr <= 24, mm <= 60 bounds
+    if b[pos] == b'Z' && pos + 1 == b.len() {
+        return Some(ndt.and_utc());
+    }
+    if (b[pos] == b'+' || b[pos] == b'-')
+        && pos + 6 == b.len()
+        && b[pos + 1..pos + 3].iter().all(|c| c.is_ascii_digit())
+        && b[pos + 3] == b':'
+        && b[pos + 4..pos + 6].iter().all(|c| c.is_ascii_digit())
+    {
+        let tz_hr: i64 = s[pos + 1..pos + 3].parse().ok()?;
+        let tz_mm: i64 = s[pos + 4..pos + 6].parse().ok()?;
+        if tz_hr > 24 || tz_mm > 60 {
+            return None;
+        }
+        let mut zone_offset = (tz_hr * 60 + tz_mm) * 60;
+        if b[pos] == b'-' {
+            zone_offset = -zone_offset;
+        }
+        let utc_ndt = ndt - chrono::TimeDelta::seconds(zone_offset);
+        return Some(utc_ndt.and_utc());
+    }
+    None
+}
+
 pub(crate) fn stamp_str(s: &str) -> String {
     if s.is_empty() {
         return String::new();
@@ -835,13 +939,8 @@ pub(crate) fn stamp_str(s: &str) -> String {
     if is_canonical_utc_rfc3339_nano(s) {
         return s.to_string();
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return format_utc_rfc3339_nano(dt.with_timezone(&Utc));
-    }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return format_utc_rfc3339_nano(ndt.and_utc());
-        }
+    if let Some(dt) = parse_go_timestamp_layouts(s) {
+        return format_utc_rfc3339_nano(dt);
     }
     let (whole, frac) = match s.split_once('.') {
         Some((w, f)) => (w, f),

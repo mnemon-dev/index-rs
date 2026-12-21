@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::{claw_file, claw_format, format_by_id, to_slash, Format};
+use crate::formats::{claw_file, claw_format, format_by_id, go_ext, to_slash, Format};
 use crate::generations::{input_rank, select_dsh_generations};
 use crate::lines::LineReader;
 use crate::native_paths::folder_at;
@@ -134,23 +134,21 @@ impl Scan {
     }
 
     pub fn process_file(&mut self) -> anyhow::Result<()> {
-        let p = Path::new(&self.path);
-        let base_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let base_name = fileidentity::base_native(&self.path);
         if self.format.id == "vibe" && base_name == "CURRENT" {
             return self.vibe_unified();
         }
         let lower_name = base_name.to_ascii_lowercase();
-        let ext = Path::new(&lower_name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        if matches!(ext.as_str(), ".db" | ".sqlite" | ".sqlite3" | ".vscdb") {
+        let ext = go_ext(&lower_name);
+        if matches!(ext, ".db" | ".sqlite" | ".sqlite3" | ".vscdb") {
             return self.database();
         }
         if ext == ".pb" && (self.format.id == "antigravity" || self.format.id == "antigravity-cli")
         {
-            let mut id = base_name.strip_suffix(".pb").unwrap_or(base_name).to_string();
+            let mut id = base_name
+                .strip_suffix(".pb")
+                .unwrap_or(&base_name)
+                .to_string();
             if self.folder(1) == "implicit" {
                 id = format!("implicit-{id}");
             }
@@ -166,11 +164,7 @@ impl Scan {
 
         let path_clone = PathBuf::from(&self.path);
         with_transcript_reader(&path_clone, |reader, inner_name| {
-            let mut inner_ext = Path::new(inner_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|e| format!(".{e}"))
-                .unwrap_or_default();
+            let mut inner_ext = go_ext(inner_name).to_string();
             if claw_format(&self.format.id) && claw_file(inner_name).is_some() {
                 inner_ext = ".jsonl".to_string();
             }
@@ -217,7 +211,7 @@ impl Scan {
             offset += line_len as i64;
             n += 1;
 
-            let trimmed = trim_ascii_bytes(&line_bytes);
+            let trimmed = trim_go_space_bytes(&line_bytes);
             if trimmed.is_empty() {
                 continue;
             }
@@ -255,17 +249,61 @@ impl Scan {
     }
 }
 
-fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
-    while let Some(&first) = b.first() {
-        if first.is_ascii_whitespace() {
+/// Trims leading and trailing Unicode whitespace (`unicode.IsSpace`) from `b`,
+/// matching Go's `bytes.TrimSpace(b)` 1:1 (including `\x0b`, `\u{0085}`, `\u{00a0}`, and Unicode `Zs`).
+pub(crate) fn trim_go_space_bytes(mut b: &[u8]) -> &[u8] {
+    while !b.is_empty() {
+        let first = b[0];
+        if matches!(first, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
             b = &b[1..];
+            continue;
+        }
+        if first < 0x80 {
+            break;
+        }
+        let max_len = b.len().min(4);
+        let mut matched_len = 0usize;
+        for l in 2..=max_len {
+            if let Ok(s) = std::str::from_utf8(&b[..l]) {
+                if let Some(ch) = s.chars().next() {
+                    if ch.is_whitespace() {
+                        matched_len = ch.len_utf8();
+                    }
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            b = &b[matched_len..];
         } else {
             break;
         }
     }
-    while let Some(&last) = b.last() {
-        if last.is_ascii_whitespace() {
+    while !b.is_empty() {
+        let last = b[b.len() - 1];
+        if matches!(last, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
             b = &b[..b.len() - 1];
+            continue;
+        }
+        if last < 0x80 {
+            break;
+        }
+        let min_start = b.len().saturating_sub(4);
+        let mut matched_len = 0usize;
+        for start in (min_start..b.len()).rev() {
+            if (b[start] & 0xC0) != 0x80 {
+                if let Ok(s) = std::str::from_utf8(&b[start..]) {
+                    if let Some(ch) = s.chars().next_back() {
+                        if ch.is_whitespace() {
+                            matched_len = ch.len_utf8();
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if matched_len > 0 {
+            b = &b[..b.len() - matched_len];
         } else {
             break;
         }
@@ -273,7 +311,7 @@ fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
     b
 }
 
-fn read_line_bounded<B: BufRead>(
+pub(crate) fn read_line_bounded<B: BufRead>(
     br: &mut B,
     out: &mut Vec<u8>,
     max_bytes: usize,
@@ -310,8 +348,101 @@ pub(crate) fn decode_bytes(b: &[u8]) -> anyhow::Result<Value> {
 }
 
 pub(crate) fn decode_str(s: &str) -> anyhow::Result<Value> {
-    let v: Value = serde_json::from_str(s)?;
-    Ok(v)
+    match serde_json::from_str::<Value>(s) {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            if let Some(sanitized) = sanitize_lone_json_surrogates(s) {
+                if let Ok(v) = serde_json::from_str::<Value>(&sanitized) {
+                    return Ok(v);
+                }
+            }
+            Err(err.into())
+        }
+    }
+}
+
+/// Replaces unpaired UTF-16 surrogate escapes (`\uD800..\uDFFF`) inside JSON string literals
+/// with `\ufffd`, matching Go's `encoding/json` decoder while preserving valid surrogate pairs.
+fn sanitize_lone_json_surrogates(s: &str) -> Option<String> {
+    if !s.contains("\\u") && !s.contains("\\U") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut changed = false;
+    let mut i = 0usize;
+
+    let parse_u4 = |b: &[u8], pos: usize| -> Option<u16> {
+        if pos + 6 > b.len() || b[pos] != b'\\' || b[pos + 1] != b'u' {
+            return None;
+        }
+        let hex_str = std::str::from_utf8(&b[pos + 2..pos + 6]).ok()?;
+        if !hex_str.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(hex_str, 16).ok()
+    };
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !in_string {
+            if c == b'"' {
+                in_string = true;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_string = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            if let Some(code1) = parse_u4(bytes, i) {
+                if (0xD800..=0xDBFF).contains(&code1) {
+                    if let Some(code2) = parse_u4(bytes, i + 6) {
+                        if (0xDC00..=0xDFFF).contains(&code2) {
+                            out.extend_from_slice(&bytes[i..i + 12]);
+                            i += 12;
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(b"\\ufffd");
+                    changed = true;
+                    i += 6;
+                    continue;
+                } else if (0xDC00..=0xDFFF).contains(&code1) {
+                    out.extend_from_slice(b"\\ufffd");
+                    changed = true;
+                    i += 6;
+                    continue;
+                } else {
+                    out.extend_from_slice(&bytes[i..i + 6]);
+                    i += 6;
+                    continue;
+                }
+            }
+            // Any other escape sequence `\<char>`: copy both bytes so `\\` cannot trigger `\u`
+            out.push(b'\\');
+            i += 1;
+            if i < bytes.len() {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+
+    if changed {
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
 }
 
 pub(crate) fn bounded_read<R: Read>(r: R, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
@@ -333,22 +464,17 @@ pub(crate) fn with_transcript_reader<F>(path: &Path, fn_cb: F) -> anyhow::Result
 where
     F: FnOnce(&mut dyn Read, &str) -> anyhow::Result<()>,
 {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
+    let path_str = path.to_string_lossy();
+    let name = fileidentity::base_native(&path_str);
+    let ext = go_ext(&name);
     let mut f = File::open(path)?;
     if ext == ".zst" || ext == ".zstd" {
         let mut z = zstd::stream::read::Decoder::new(f)?;
-        let inner_name = name.strip_suffix(&ext).unwrap_or(name);
+        z.window_log_max(28)?;
+        let inner_name = name.strip_suffix(ext).unwrap_or(&name);
         fn_cb(&mut z, inner_name)
     } else {
-        fn_cb(&mut f, name)
+        fn_cb(&mut f, &name)
     }
 }
 
@@ -364,7 +490,7 @@ where
         if n == 0 {
             break;
         }
-        let trimmed = trim_ascii_bytes(&line);
+        let trimmed = trim_go_space_bytes(&line);
         if trimmed.is_empty() {
             continue;
         }
@@ -706,15 +832,11 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
     let info = fs::metadata(path)?;
     let size = info.len() as i64;
     let mut tail_digest = tail_anchor_digest(path, size).unwrap_or_default();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
-        .unwrap_or_default();
+    let ext = go_ext(&path_str).to_ascii_lowercase();
     let mut is_plain_lines = ext == ".jsonl" || ext == ".ndjson";
     if claw_format(format) {
-        let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if claw_file(base).is_some() && ext != ".zst" && ext != ".zstd" {
+        let base = fileidentity::base_native(&path_str);
+        if claw_file(&base).is_some() && ext != ".zst" && ext != ".zstd" {
             is_plain_lines = true;
         }
     }
@@ -919,7 +1041,7 @@ fn seed_header(sc: &mut Scan, path: &Path) -> Option<LineReader> {
     if n == 0 {
         return None;
     }
-    let v = decode_bytes(trim_ascii_bytes(&line)).ok()?;
+    let v = decode_bytes(trim_go_space_bytes(&line)).ok()?;
     if !v.is_object() {
         return None;
     }

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::branches::{branches, BranchNode};
 use crate::envelopes::{claude_user_text, harness_frame, tag_body, user_request};
-use crate::formats::{claude_companion, claw_file, claw_format, plain_name, uuid_name_re};
+use crate::formats::{claude_companion, claw_file, claw_format, plain_name, posix_base, uuid_name_re};
 use crate::is_assistant_tool_frame;
 use crate::native_paths::{claw_id, grok_summary_parent, native_line_id};
 use crate::read_engine::{decode_str, Scan};
@@ -626,10 +626,7 @@ impl LineReader {
                     let mut par = str_at(o, &["branchedFrom", "parentSession"]);
                     if !par.is_empty() {
                         let norm = par.replace('\\', "/");
-                        let base = Path::new(&norm)
-                            .file_name()
-                            .and_then(|x| x.to_str())
-                            .unwrap_or(&norm);
+                        let base = posix_base(&norm);
                         par = base.strip_suffix(".jsonl").unwrap_or(base).to_string();
                         let rel = if s.format.id == "omp" { "" } else { "fork" };
                         s.tr_mut(idx).link(&par, rel);

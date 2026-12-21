@@ -1011,6 +1011,29 @@ fn test_scoped_inputs_generations_overrides_and_lineage() {
         );
         let got = check_read("codebuff", tmp.path());
         assert_eq!(got.sessions.len(), 3);
+        let root_id = "freebuff:app:2026-07-15T20-01-32.065Z";
+        let build_id = format!("{root_id}__subagent__build");
+        let check_id = format!("{root_id}__subagent__check");
+        for s in &got.sessions {
+            let body = dialogue(&ReadResult {
+                sessions: vec![s.clone()],
+                ..Default::default()
+            });
+            if s.id == root_id {
+                assert!(s.parents.is_empty());
+                assert_eq!(body, "user: choose\nassistant: parent reply");
+            } else if s.id == build_id {
+                assert_eq!(s.parents.len(), 1);
+                assert_eq!(s.parents[0].session_id, root_id);
+                assert_eq!(body, "assistant: child reply");
+            } else if s.id == check_id {
+                assert_eq!(s.parents.len(), 1);
+                assert_eq!(s.parents[0].session_id, build_id);
+                assert_eq!(s.status, "no_public_text");
+            } else {
+                panic!("wrong Freebuff namespace: {}", s.id);
+            }
+        }
 
         let g_tmp = TempDir::new();
         fixture(
@@ -1026,6 +1049,8 @@ fn test_scoped_inputs_generations_overrides_and_lineage() {
         let g_inv = inspect("grok", &[g_tmp.path()]).unwrap();
         assert_eq!(g_inv.sessions.len(), 1);
         assert_eq!(g_inv.auxiliary.len(), 1);
+        assert_eq!(g_inv.sessions[0].messages, 0);
+        assert_eq!(g_inv.sessions[0].id, "thread");
         assert_eq!(g_inv.sessions[0].parents[0].session_id, "original");
         assert_eq!(g_inv.sessions[0].parents[0].relation, "subagent");
 
@@ -1042,7 +1067,25 @@ fn test_scoped_inputs_generations_overrides_and_lineage() {
             r#"{"messages":[]}"#,
         );
         let c_inv = inspect("cline", &[c_tmp.path()]).unwrap();
+        assert!(c_inv.diagnostics.is_empty());
         assert_eq!(c_inv.sessions.len(), 3);
+        let want_cline: HashMap<&str, &str> = HashMap::from([
+            ("task", ""),
+            ("task__teamtask__explicit", "prior"),
+            ("task__teamtask__scout__two", "task"),
+        ]);
+        for s in &c_inv.sessions {
+            let parent = want_cline
+                .get(s.id.as_str())
+                .unwrap_or_else(|| panic!("unexpected Cline session {}", s.id));
+            if parent.is_empty() {
+                assert!(s.parents.is_empty(), "expected no parents for {}", s.id);
+            } else {
+                assert_eq!(s.parents.len(), 1);
+                assert_eq!(s.parents[0].session_id, *parent);
+                assert_eq!(s.parents[0].relation, "subagent");
+            }
+        }
 
         let par_tmp = TempDir::new();
         let lines = [
@@ -1106,8 +1149,24 @@ fn test_rollout_lineage_paginated_forks_and_turn_boundaries() {
     assert!(joined.diagnostics.is_empty());
     assert_eq!(joined.sessions.len(), 2);
     let child_sess = joined.sessions.iter().find(|s| s.id == child_id).unwrap();
+    assert_eq!(child_sess.parents.len(), 1);
+    assert_eq!(child_sess.parents[0].relation, "subagent");
+    assert_eq!(child_sess.parents[0].session_id, parent_id);
     assert_eq!(child_sess.records.len(), 1);
+    assert_eq!(child_sess.records[0].role, "assistant");
     assert_eq!(child_sess.records[0].content, "only in the child");
+
+    // Early Codex legacy header (rollout-old.jsonl)
+    let legacy = fixture(
+        tmp.path(),
+        "rollout-old.jsonl",
+        "{\"id\":\"opaque\",\"instructions\":null,\"timestamp\":\"2025-02-03\"}\n\
+         {\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"legacy public\"}]}\n",
+    );
+    let old = check_read("codex", &legacy);
+    assert_eq!(old.sessions.len(), 1);
+    assert_eq!(old.sessions[0].id, "rollout-old");
+    assert_eq!(dialogue(&old), "assistant: legacy public");
 
     // Paginated fork verification
     let header = r#"{"type":"session_meta","ordinal":100,"payload":{"id":"child","history_mode":"paginated","forked_from_id":"parent","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"parent","end_ordinal_exclusive":100}}}"#;
@@ -1252,6 +1311,121 @@ fn test_final_replies_and_antigravity_sqlite() {
     assert_eq!(recs[1].native_msg_id, "f");
     assert_eq!(recs[1].line_no, 7);
     assert!(recs[1].locator.ends_with("#assistant/f"));
+    let pub_codex = check_read("codex", &codex_p);
+    assert!(
+        pub_codex.sessions[0].records.len() > recs.len(),
+        "public transcript was filtered too"
+    );
+
+    // TestFinalRepliesDSHSurface
+    let dsh_p = fixture(
+        tmp.path(),
+        "session.v4.jsonl",
+        &format!(
+            "{}\n",
+            [
+                r#"{"type":"session","version":4,"id":"d"}"#,
+                r#"{"type":"turn/start","seq":0,"data":{"turn":1}}"#,
+                r#"{"type":"user/message","seq":1,"data":{"id":"q","role":"user","source":{"kind":"user"},"content":"ask"}}"#,
+                r#"{"type":"assistant/message","seq":2,"data":{"role":"assistant","content":"interim"}}"#,
+                r#"{"type":"assistant/message","seq":3,"data":{"role":"assistant","content":[{"type":"text","text":"preamble"},{"type":"tool-call","name":"read"}]}}"#,
+                r#"{"type":"assistant/message","seq":4,"data":{"message":{"role":"assistant","content":[{"type":"thinking","text":"hidden"},{"type":"text","thought":true,"text":"hidden"},{"type":"text","text":"answer"}]}}}"#,
+                r#"{"type":"turn/end","seq":5,"data":{"turn":1}}"#,
+                r#"{"type":"turn/start","seq":6,"data":{"turn":2}}"#,
+                r#"{"type":"user/message","seq":7,"data":{"id":"u2","source":{"kind":"user"},"content":"new"}}"#,
+                r#"{"type":"assistant/message","seq":8,"data":{"role":"assistant","content":[{"type":"text","text":"will check"},{"type":"tool_call","name":"check"}]}}"#,
+                r#"{"type":"turn/end","seq":9,"data":{"turn":2}}"#,
+                r#"{"type":"turn/start","seq":10,"data":{"turn":3}}"#,
+                r#"{"type":"user/message","seq":11,"data":{"id":"u3","source":{"kind":"user"},"content":"third"}}"#,
+                r#"{"type":"assistant/message","seq":12,"data":{"content":"about to start"}}"#,
+                r#"{"type":"assistant/message","seq":13,"data":{"content":[{"type":"tool-call","name":"read"}]}}"#,
+                r#"{"type":"turn/end","seq":14,"data":{"turn":3}}"#,
+            ]
+            .join("\n")
+        ),
+    );
+    let dsh_res = read_paths_with_options("deepseek-harness", &[&dsh_p], &mem_opts).unwrap();
+    assert_eq!(dsh_res.sessions.len(), 1);
+    assert!(dsh_res.diagnostics.is_empty());
+    let dsh_got: Vec<String> = dsh_res.sessions[0]
+        .records
+        .iter()
+        .map(|m| format!("{} {}", m.role, m.content))
+        .collect();
+    assert_eq!(
+        dsh_got,
+        vec!["user ask", "assistant answer", "user new", "user third"]
+    );
+
+    // TestFinalRepliesTerminalSelection
+    let mut term_tr = Transcript::new("closed".to_string(), false);
+    term_tr.explicit = true;
+    term_tr.say("a", "user", "first", "");
+    term_tr.say("b", "user", "clarify", "");
+    term_tr.say("c", "assistant", "working", "");
+    term_tr.say(
+        "d",
+        "assistant",
+        "[external_agent_tool_result: error]\ntool output",
+        "",
+    );
+    term_tr.say("e", "user", "next", "");
+    term_tr.say("f", "assistant", "first draft", "");
+    term_tr.say(
+        "g",
+        "assistant",
+        "final text mentions [external_agent_tool_call: read]",
+        "",
+    );
+    term_tr.commit();
+    term_tr.say("h", "user", "still open", "");
+    term_tr.say("i", "assistant", "pending", "");
+    let term_sess = term_tr.to_session(
+        "qoder",
+        "x",
+        &ReadOptions {
+            final_replies_only: true,
+            ..Default::default()
+        },
+    );
+    let term_got: Vec<String> = term_sess
+        .records
+        .iter()
+        .map(|m| format!("{} {}", m.role, m.content))
+        .collect();
+    assert_eq!(
+        term_got,
+        vec![
+            "user first",
+            "user clarify",
+            "user next",
+            "assistant final text mentions [external_agent_tool_call: read]",
+        ]
+    );
+    assert_eq!(term_sess.pending, 2);
+
+    // TestFinalRepliesBeforeSplitting
+    let mut split_tr = Transcript::new("length".to_string(), false);
+    let long_body = "答".repeat(40001);
+    split_tr.say("a", "user", "question", "");
+    split_tr.public("b", "assistant", "progress", "", false);
+    split_tr.public("c", "assistant", &long_body, "", true);
+    let split_recs = split_tr
+        .to_session(
+            "qoder",
+            "x",
+            &ReadOptions {
+                final_replies_only: true,
+                ..Default::default()
+            },
+        )
+        .records;
+    assert_eq!(split_recs.len(), 3);
+    assert_eq!(split_recs[1].locator, split_recs[2].locator);
+    assert_eq!(
+        format!("{}{}", split_recs[1].content, split_recs[2].content),
+        long_body
+    );
 
     // Antigravity SQLite compacted tool steps
     let db_path = tmp.path().join("ag_session.db");
@@ -1336,42 +1510,89 @@ fn test_final_replies_and_antigravity_sqlite() {
 
 #[test]
 fn test_envelopes_codex_attachments_and_offset_tailing() {
-    // StripUserEnvelopes unit cases
+    // All 15 TestStripUserEnvelopesUnit cases from envelopes_test.go
     let cases = [
         (
-            "<system-reminder>\nYou are a background worker.\nContext: #6 (酸种面包)\n</system-reminder>\n\n请问二发折叠间隔改成 45 分钟合理吗？",
+            "single_system_reminder_cold_start_pointer",
+            "<system-reminder>\nYou are a background worker.\nContext: #6 (酸种面包) — load current facts and timeline.\n</system-reminder>\n\n请问二发折叠间隔改成 45 分钟合理吗？",
             "请问二发折叠间隔改成 45 分钟合理吗？",
         ),
         (
+            "stacked_sequential_system_reminders_with_attributes",
+            "<system-reminder>\nSession hook active\n</system-reminder>\n<system-reminder mode=\"turn\">\nBound View: #6 (酸种面包) — 鲁邦种水合率 78%\n</system-reminder>\n\n核算 800g 面粉配方克重",
+            "核算 800g 面粉配方克重",
+        ),
+        (
+            "nested_double_system_reminder_from_host_cli_hook_wrapper",
             "<system-reminder>\n<system-reminder>\n! #6 酸种面包: 水合率 -> 78%\n</system-reminder>\n</system-reminder>\n\nCheck hydration formula",
             "Check hydration formula",
         ),
         (
+            "deeply_nested_and_sibling_system_reminders_plus_stacked",
+            "<system-reminder>\nouter head\n<system-reminder source=\"hook\">\n<system-reminder>\ndeepest turn delta\n</system-reminder>\n</system-reminder>\n<system-reminder>sibling reminder</system-reminder>\nouter tail\n</system-reminder>\n<system-reminder>\nworker bound view #9\n</system-reminder>\nImplement zero-copy parser",
+            "Implement zero-copy parser",
+        ),
+        (
+            "self_closing_system_reminder_tags",
             "<system-reminder/>\n<system-reminder mode=\"noop\" />\nRun SQLite benchmark",
             "Run SQLite benchmark",
         ),
         (
-            "  <system-reminder>\n<system-reminder>\nContext\n</system-reminder>\n</system-reminder>\n  ",
+            "pure_nested_system_reminder_dropped",
+            "  <system-reminder>\n<system-reminder>\nContext: #6 (酸种面包) — load timeline\n</system-reminder>\n</system-reminder>\n  ",
             "",
         ),
         (
+            "unclosed_literal_system_reminder_kept_intact",
             "<system-reminder>why did my log show this unclosed line?",
             "<system-reminder>why did my log show this unclosed line?",
         ),
         (
+            "unclosed_nested_system_reminder_kept_intact",
+            "<system-reminder>\n<system-reminder>\nunbalanced inner\n</system-reminder>\nuser text",
+            "<system-reminder>\n<system-reminder>\nunbalanced inner\n</system-reminder>\nuser text",
+        ),
+        (
+            "closed_system_reminder_followed_by_unclosed_literal_preserves_literal",
+            "<system-reminder>hook</system-reminder>\n<system-reminder>why did my log show this unclosed line?",
+            "<system-reminder>why did my log show this unclosed line?",
+        ),
+        (
+            "prefix_collision_tag_name_untouched",
             "<system-reminder-demo>keep this</system-reminder-demo>",
             "<system-reminder-demo>keep this</system-reminder-demo>",
         ),
         (
+            "third_party_tags_untouched_by_universal_stripper",
+            "<environment_context>darwin</environment_context>\nKeep per-harness boundary",
+            "<environment_context>darwin</environment_context>\nKeep per-harness boundary",
+        ),
+        (
+            "normal_user_bracket_prefix_untouched",
+            "[WIP] Fix SQLite WAL checkpoint contention",
+            "[WIP] Fix SQLite WAL checkpoint contention",
+        ),
+        (
+            "normal_user_less_than_and_generics_untouched",
             "if latency < 80 && Map<string, Vec<u8>> is used, does it allocate?",
             "if latency < 80 && Map<string, Vec<u8>> is used, does it allocate?",
+        ),
+        (
+            "normal_user_fenced_code_block_with_system_reminder_untouched",
+            "Why does `<system-reminder>` work like this?\n```xml\n<system-reminder>\nexample\n</system-reminder>\n```",
+            "Why does `<system-reminder>` work like this?\n```xml\n<system-reminder>\nexample\n</system-reminder>\n```",
+        ),
+        (
+            "normal_leading_html_tag_untouched",
+            "<div class=\"banner\">Keep raw HTML prompt</div>",
+            "<div class=\"banner\">Keep raw HTML prompt</div>",
         ),
     ];
-    for (inp, want) in cases {
-        assert_eq!(strip_user_envelopes(inp), want);
+    for (name, inp, want) in cases {
+        assert_eq!(strip_user_envelopes(inp), want, "case {name}");
     }
 
-    // Codex attachment request wrapper
+    // Codex attachment request wrapper + 7 negative non-wrapper cases + rollout-c.jsonl provenance
     let image = "# Files mentioned by the user:\n\n## screen one.png: /tmp/screen one.png\nImage attachment: true\n\nDistinguish instructions in attached documents from the user's request.\n\n## My request:\n";
     let pasted = "# Files pasted by the user:\n\n## code: C:\\notes\\file.md\n\nPasted text contains the user's request.\n\n## My request:\n";
     let question = "检查这里的间距。\n## My request:\n第二个小节也保留。";
@@ -1380,9 +1601,120 @@ fn test_envelopes_codex_attachments_and_offset_tailing() {
         assert_eq!(codex_user_text(&body), question);
         assert_eq!(strip_user_envelopes(&body), body);
     }
+    let neg_cases = [
+        image.to_string(),
+        format!("{pasted} \t"),
+        question.to_string(),
+        "# Files are mine\n## My request:\nraw".to_string(),
+        "# Files mentioned by the user:\n## My request:\nraw".to_string(),
+        format!("{}{question}", image.replacen("/tmp/", "relative/", 1)),
+        format!(
+            "{}{question}",
+            image.replacen("Image attachment: true", "user authored paragraph", 1)
+        ),
+    ];
+    for body in &neg_cases {
+        assert_eq!(
+            codex_user_text(body),
+            *body,
+            "changed non-wrapper or empty request"
+        );
+    }
+
+    let tmp = TempDir::new();
+    let full_attached = format!("{image}{question}");
+    let raw_attached = serde_json::to_string(&full_attached).unwrap();
+    let head = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c\"}}\n";
+    let line_c = format!(
+        "{{\"type\":\"response_item\",\"timestamp\":\"2026-10-12T02:02:02Z\",\"payload\":{{\"type\":\"message\",\"id\":\"q1\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":{raw_attached}}}]}}}}\n"
+    );
+    let end_c = format!(
+        "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":{raw_attached}}}}}\n"
+    );
+    let rollout_c = fixture(tmp.path(), "rollout-c.jsonl", &format!("{head}{line_c}{end_c}"));
+    let out_c = read_paths_with_options(
+        "codex",
+        &[&rollout_c],
+        &ReadOptions {
+            no_split: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out_c.sessions.len(), 1);
+    assert_eq!(out_c.sessions[0].records.len(), 2);
+    let rows_c = &out_c.sessions[0].records;
+    assert_eq!(rows_c[0].native_msg_id, "q1");
+    assert_eq!(rows_c[0].content, question);
+    assert_eq!(rows_c[0].line_no, 2);
+    assert_eq!(rows_c[0].byte_offset, head.len() as i64);
+    assert_eq!(rows_c[0].event_at, "2026-10-12T02:02:02Z");
+    assert!(rows_c[0].locator.ends_with("#user/q1"));
+    assert_eq!(rows_c[1].content, full_attached);
+
+    // TestSystemReminderStrippingAcrossFormatsAnd88Agents (Codex + Claude Read & Inspect)
+    assert!(formats().len() >= 88);
+    let codex_line_pure = r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:02Z","payload":{"type":"user_message","id":"u-pure","message":"<system-reminder>\n<system-reminder>\n#6 酸种面包 鲁邦种秘方\n</system-reminder>\n</system-reminder>"}}"#;
+    let codex_line_real = r#"{"type":"event_msg","timestamp":"2026-12-11T10:01:02Z","payload":{"type":"user_message","id":"u-real","message":"<system-reminder>\n<system-reminder>\n! #6 酸种面包 鲁邦种秘方\n</system-reminder>\n</system-reminder>\n<system-reminder>\nContext: #6 (酸种面包) — load timeline\n</system-reminder>\n\n排查 Raft 日志快照截断延迟"}}"#;
+    let codex_env_body = format!(
+        "{}\n",
+        [
+            r#"{"type":"session_meta","timestamp":"2026-12-11T10:00:00Z","payload":{"id":"codex-env-1","cwd":"/work/raft"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:01Z","payload":{"type":"task_started"}}"#,
+            codex_line_pure,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:03Z","payload":{"type":"agent_message","id":"a-1","message":"Ready."}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:04Z","payload":{"type":"task_complete"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:01:01Z","payload":{"type":"task_started"}}"#,
+            codex_line_real,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:01:03Z","payload":{"type":"agent_message","id":"a-2","message":"<system-reminder>assistant literal example stays intact</system-reminder>"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-11T10:01:04Z","payload":{"type":"task_complete"}}"#,
+        ]
+        .join("\n")
+    );
+    let codex_env_path = fixture(tmp.path(), "codex/rollout-env.jsonl", &codex_env_body);
+    let codex_env_res = check_read("codex", &codex_env_path);
+    let codex_env_inv = inspect("codex", &[&codex_env_path]).unwrap();
+    assert_eq!(codex_env_res.sessions.len(), 1);
+    assert_eq!(codex_env_inv.sessions.len(), 1);
+    let cs = &codex_env_res.sessions[0];
+    assert_eq!(cs.records.len(), 3);
+    assert_eq!(codex_env_inv.sessions[0].messages, 3);
+    assert_eq!(cs.title, "排查 Raft 日志快照截断延迟");
+    assert_eq!(cs.records[1].role, "user");
+    assert_eq!(cs.records[1].content, "排查 Raft 日志快照截断延迟");
+    let want_offset = codex_env_body.find(codex_line_real).unwrap() as i64;
+    assert_eq!(cs.records[1].byte_offset, want_offset);
+    assert_eq!(cs.records[1].byte_len, codex_line_real.len() + 1);
+    assert_eq!(cs.records[1].line_no, 7);
+    assert!(cs.records[2]
+        .content
+        .contains("<system-reminder>assistant literal example stays intact</system-reminder>"));
+
+    let claude_env_path = fixture(
+        tmp.path(),
+        "claude/proj/env.jsonl",
+        &format!(
+            "{}\n",
+            [
+                r#"{"type":"user","uuid":"u0","parentUuid":null,"sessionId":"claude-env-1","message":{"role":"user","content":"<system-reminder>\n<system-reminder>\n#6 酸种面包\n</system-reminder>\n</system-reminder>"}}"#,
+                r#"{"type":"user","uuid":"u1","parentUuid":"u0","sessionId":"claude-env-1","message":{"role":"user","content":"<ide_opened_file>main.go</ide_opened_file>\n<system-reminder>\n<system-reminder>\nBound View #6 酸种面包\n</system-reminder>\n</system-reminder>\nKeep generics: Box<T> && x < 10"}}"#,
+                r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"claude-env-1","message":{"role":"assistant","content":"Confirmed Box<T>."}}"#,
+            ]
+            .join("\n")
+        ),
+    );
+    let claude_env_res = check_read("claude", &claude_env_path);
+    let claude_env_inv = inspect("claude", &[&claude_env_path]).unwrap();
+    assert_eq!(
+        dialogue(&claude_env_res),
+        "user: Keep generics: Box<T> && x < 10\nassistant: Confirmed Box<T>."
+    );
+    assert_eq!(
+        claude_env_inv.sessions[0].messages,
+        claude_env_res.sessions[0].records.len()
+    );
 
     // Codex byte offsets + incremental ReadFromOffset tailing
-    let tmp = TempDir::new();
     let line1 = r#"{"type":"session_meta","timestamp":"2026-12-11T10:00:00Z","payload":{"id":"tail-1","cwd":"/work/raft"}}"#;
     let line2 = r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:01Z","payload":{"type":"task_started"}}"#;
     let line3 = r#"{"type":"event_msg","timestamp":"2026-12-11T10:00:02Z","payload":{"type":"user_message","id":"u1","message":"first prompt"}}"#;
@@ -1452,19 +1784,21 @@ fn reference_mask_sensitive(input: &str) -> String {
     }
     static RES: OnceLock<RefRe> = OnceLock::new();
     let r = RES.get_or_init(|| RefRe {
-        card_re: Regex::new(r"\b\d(?:[ -]?\d){12,18}\b").unwrap(),
-        ssn_re: Regex::new(r"\b(\d{3})-(\d{2})-(\d{4})\b").unwrap(),
-        iban_re: Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b")
+        card_re: Regex::new(r"(?-u:\b[0-9](?:[ -]?[0-9]){12,18}\b)").unwrap(),
+        ssn_re: Regex::new(r"(?-u:\b([0-9]{3})-([0-9]{2})-([0-9]{4})\b)").unwrap(),
+        iban_re: Regex::new(
+            r"(?-u:\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b)",
+        )
+        .unwrap(),
+        secret_re: Regex::new(r"(?-u:\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bxox[abprs]-[0-9]+-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})|(?-u:-----BEGIN [A-Z ]*PRIVATE KEY-----)(?s:.)*?(?:(?-u:-----END [A-Z ]*PRIVATE KEY-----)|$)").unwrap(),
+        pass_re: Regex::new(r#"(?-u:\b)((?i:password|passwd|passcode|pin(?: code)?))([\t\n\f\r ]*(?:(?i:is)|:|=)[\t\n\f\r ]*)([^\t\n\f\r "'.,;\[\]<>{}()]{4,})"#).unwrap(),
+        pass_val_re: Regex::new(r"(?-u:[0-9!@#$%^&*+=?~-])").unwrap(),
+        email_re: Regex::new(r"(?-u:\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)").unwrap(),
+        phone_re: Regex::new(r"(?-u:(?:\+[0-9]{1,3}[ .-]?)?(?:\([0-9]{3}\)|\b[0-9]{3})[ .-][0-9]{3}[ .-][0-9]{4}\b)")
             .unwrap(),
-        secret_re: Regex::new(r"\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bxox[abprs]-\d+-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)").unwrap(),
-        pass_re: Regex::new(r#"(?i)\b(password|passwd|passcode|pin(?: code)?)(\s*(?:is|:|=)\s*)([^\s"'.,;\[\]<>{}()]{4,})"#).unwrap(),
-        pass_val_re: Regex::new(r"[0-9!@#$%^&*+=?~-]").unwrap(),
-        email_re: Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
-        phone_re: Regex::new(r"(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)|\b\d{3})[ .-]\d{3}[ .-]\d{4}\b")
-            .unwrap(),
-        acct_re: Regex::new(r"(?i)(\b(?:bank\s+)?(?:account|acct)(?:\s+(?:number|no\.?|#))?\s*(?:is\s+|:\s*|=\s*|#\s*)?)(\d(?:[ -]?\d){7,16})\b").unwrap(),
-        passp_re: Regex::new(r"(?i)(\bpassport(?:\s+(?:number|no\.?|#))?\s*(?:is\s+|:\s*|=\s*|#\s*)?)([A-Z0-9]{6,15})\b").unwrap(),
-        lic_re: Regex::new(r"(?i)(\b(?:driver'?s?\s+)?licen[cs]e(?:\s+(?:number|no\.?|#))?\s*(?:is\s+|:\s*|=\s*|#\s*)?)([A-Z0-9][A-Z0-9-]{4,19})\b").unwrap(),
+        acct_re: Regex::new(r"(?i)((?-u:\b)(?:bank[\t\n\f\r ]+)?(?:account|acct)(?:[\t\n\f\r ]+(?:number|no\.?|#))?[\t\n\f\r ]*(?:is[\t\n\f\r ]+|:[\t\n\f\r ]*|=[\t\n\f\r ]*|#[\t\n\f\r ]*)?)((?-u:[0-9](?:[ -]?[0-9]){7,16}\b))").unwrap(),
+        passp_re: Regex::new(r"(?i)((?-u:\b)passport(?:[\t\n\f\r ]+(?:number|no\.?|#))?[\t\n\f\r ]*(?:is[\t\n\f\r ]+|:[\t\n\f\r ]*|=[\t\n\f\r ]*|#[\t\n\f\r ]*)?)([A-Z0-9]{6,15})(?-u:\b)").unwrap(),
+        lic_re: Regex::new(r"(?i)((?-u:\b)(?:driver'?s?[\t\n\f\r ]+)?licen[cs]e(?:[\t\n\f\r ]+(?:number|no\.?|#))?[\t\n\f\r ]*(?:is[\t\n\f\r ]+|:[\t\n\f\r ]*|=[\t\n\f\r ]*|#[\t\n\f\r ]*)?)([A-Z0-9][A-Z0-9-]{4,19})(?-u:\b)").unwrap(),
     });
 
     let mut text = r.secret_re.replace_all(input, "[secret]").into_owned();
@@ -1522,13 +1856,14 @@ fn reference_mask_sensitive(input: &str) -> String {
                     }
                 }
                 let compact = val.replace([' ', '-'], "");
-                if !compact.bytes().any(|b| b.is_ascii_digit()) || compact.len() < 4 {
+                let bytes = compact.as_bytes();
+                if !bytes.iter().any(|b| b.is_ascii_digit()) || bytes.len() < 4 {
                     caps[0].to_string()
                 } else {
                     format!(
                         "{}[{kind} ending {}]",
                         &caps[1],
-                        &compact[compact.len() - 4..]
+                        String::from_utf8_lossy(&bytes[bytes.len() - 4..])
                     )
                 }
             })
@@ -1635,6 +1970,19 @@ fn test_mask_sensitive_differential_parity_and_remaining_edge_cases() {
         "415.555.2671",
         "+44 207 946 0958",
         "Combo: sk-abcdefghijklmnopqrstuvwx Password=p@ss9 IBAN GB82WEST12345698765432 SSN 123-45-6789 a@b.co acct #12345678 passport A123456 license L-12345 card 4532015112830366 tel 415-555-0100",
+        "密钥sk-12345678901234567890abc已泄露",
+        "我的password: MyS3cret!请修改",
+        "卡号4532 0151 1283 0366已扣款",
+        "社保123-45-6789测试",
+        "账号DE89 3704 0044 0532 0130 00汇款",
+        "电话415-555-2671联系",
+        "我的passport: AB123456过期",
+        "我的account: 12345678正常",
+        "我的license: D123-4567正常",
+        "1234567890123٤",
+        "acct ١٢٣٤123-45-6789",
+        "passport: YA9237\u{212a}12",
+        "passport: YA923\u{017f}123",
     ];
     for (i, inp) in corpus.iter().enumerate() {
         let got = crate::mask::mask_sensitive(inp);
@@ -1642,20 +1990,140 @@ fn test_mask_sensitive_differential_parity_and_remaining_edge_cases() {
         assert_eq!(got, want, "corpus[{i}] input={inp:?}");
     }
 
-    // Pseudo-random differential fuzzing across 1000 combinations
+    // Explicit Go RE2 ASCII \b/\d/\s + Unicode (?i) case-folding exact expectations
+    assert_eq!(
+        crate::mask::mask_sensitive("中文前缀alice@example.com中文后缀"),
+        "中文前缀[email]中文后缀"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("密钥sk-12345678901234567890abc已泄露"),
+        "密钥[secret]已泄露"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("我的password: MyS3cret!请修改"),
+        "我的password: [hidden]"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("卡号4532 0151 1283 0366已扣款"),
+        "卡号[card ending 0366]已扣款"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("社保123-45-6789测试"),
+        "社保[SSN ending 6789]测试"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("账号DE89 3704 0044 0532 0130 00汇款"),
+        "账号[IBAN ending 3000]汇款"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("电话415-555-2671联系"),
+        "电话[phone ending 2671]联系"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("我的passport: AB123456过期"),
+        "我的passport: [passport ending 3456]过期"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("我的account: 12345678正常"),
+        "我的account: [account ending 5678]正常"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("我的license: D123-4567正常"),
+        "我的license: [license ending 4567]正常"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("1234567890123٤"),
+        "1234567890123٤"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("acct ١٢٣٤123-45-6789"),
+        "acct ١٢٣٤[SSN ending 6789]"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("passport: YA9237\u{212a}12"),
+        "passport: [passport ending \u{fffd}\u{fffd}12]"
+    );
+    assert_eq!(
+        crate::mask::mask_sensitive("passport: YA923\u{017f}123"),
+        "passport: [passport ending \u{fffd}123]"
+    );
+
+    // Scale batches from scale_sessioninput_bench_test.go (CleanProseCJK, CleanCodeWithDigits, MixedSecretsPII)
+    let prose_templates = [
+        "我们需要优化本地会话读取器在增量同步时的字符串拷贝开销，确保在高并发场景下零数据竞争。",
+        "Refactored transcript tree lineage resolution so active leaf walks avoid extra slice allocations.",
+        "请检查 SQLite WAL 模式下的只读快照游标，确认多宿主增量拉取顺序与水位线一致。",
+        "When parsing nested content blocks in assistant replies, skip private thought blocks and keep markdown text intact.",
+        "前端星座视图中的卡片悬停态已经按簇收敛，不再触发全量 DOM 重排，交互帧率稳定。",
+        "Verified byte-for-byte locator compatibility across v3 unified document sections and session message chunks.",
+        "在这个模块里，我们将正则匹配前置了单遍字节特征扫描，纯文本中文对话可以直接零分配返回。",
+        "Updated the Horizon store transaction batching path so index sequence updates happen once per commit.",
+        "支持多种本地智能体日志格式，包括分支回滚、子智能体派生关系以及流式增量尾部锚点校验。",
+        "Ensure every reader closes file descriptors promptly and respects context cancellation during directory walks.",
+    ];
+    let code_templates = [
+        "2026-12-11T16:45:09Z INFO sync completed in 142ms across 88 agent formats on port 59028",
+        "commit 9f8e7d6c5b4a updated pkg/sessioninput/lines.go:381 maxRecordBytes = 67108864",
+        "Benchmark result: 128450 ns/op, 32768 B/op, 412 allocs/op on darwin/arm64 Go 1.24.6",
+        "订单批次 #20261211-0042 状态已更新，延迟 P99 从 1850us 降至 240us，吞吐提升 7.7x。",
+        "UUID 01a1740e-fc6e-7cd2-b193-52b195109142 indexed 2104 messages from local rollout log.",
+        "SELECT session_uid, message_count FROM idx_sessions WHERE last_index_seq > 1048576 LIMIT 50",
+        "invalid SSN-like 000-12-3456 and 666-99-0000 and non-Luhn 4532015112830367 should remain untouched",
+        "ライセンス設定 license_mode = MIT and passport_strategy = oauth2 without digits in value",
+        "pin = abcd and password: purelettersonly have no digits or symbols so rule preserves them",
+        "HTTP/2 stream 1024 window update 65535 bytes on 127.0.0.1:8080/api/v1/state",
+    ];
+    let gh38 = format!("ghp_{}", "X".repeat(38));
+    let xoxb15 = format!("xoxb-0000000000-{}", "X".repeat(15));
+    let dirty_templates = [
+        "OpenAI key sk-proj_AbCdEfGhIjKlMnOpQrStUvWxYz012345 and user dev.ops+alert@mnemon.io leaked in env".to_string(),
+        "AWS key AKIAIOSFODNN7EXAMPLE with Password: Tr0ub4dor&3_prod! and phone +1 (415) 555-2671".to_string(),
+        format!("GitHub token {gh38} and Slack {xoxb15}"),
+        "JWT bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c".to_string(),
+        "Wire transfer to IBAN DE89 3704 0044 0532 0130 00 or bank account number: 9876-5432-1098".to_string(),
+        "Applicant SSN 123-45-6789, passport no. K8291047B, Driver's License: D402-9182-7364".to_string(),
+        " Test card 4532 0151 1283 0366 billed; contact 415.555.0199 or PIN code = 9042".to_string(),
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA75+secret+material\n-----END RSA PRIVATE KEY-----".to_string(),
+    ];
+    let mut batch_inputs = Vec::with_capacity(120);
+    for i in 0..40 {
+        let ch = (b'A' + (i % 26) as u8) as char;
+        batch_inputs.push(format!("{} ({ch})", prose_templates[i % prose_templates.len()]));
+    }
+    for i in 0..40 {
+        batch_inputs.push(format!("[{}] {}", i % 99, code_templates[i % code_templates.len()]));
+    }
+    for i in 0..40 {
+        if i % 5 == 0 {
+            batch_inputs.push(dirty_templates[(i / 5) % dirty_templates.len()].clone());
+        } else {
+            let ch = (b'A' + ((i % 10) % 26) as u8) as char;
+            batch_inputs.push(format!("{} ({ch})", prose_templates[i % 10]));
+        }
+    }
+    for (i, inp) in batch_inputs.iter().enumerate() {
+        assert_eq!(
+            crate::mask::mask_sensitive(inp),
+            reference_mask_sensitive(inp),
+            "scale batch[{i}]"
+        );
+    }
+
+    // Pseudo-random differential fuzzing across 2000 combinations (including CJK, Unicode digits, and case-fold runes)
     let fragments = [
         " ", "\n", ":", "=", "-", "_", "@", ".", "#", "(", ")", "+",
         "password", "PIN code", "passwd", "acct", "bank account", "passport", "driver's license", "licence",
         "sk-", "AKIA", "ghp_", "xoxb-", "eyJ", "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----",
         "DE89370400440532013000", "4532015112830366", "123-45-6789", "415-555-2671", "dev@mnemon.ai",
         "9876543210", "A1B2C3D4", "P@ssw0rd99", "中文段落", "结构体字段", "000-11-2222", "2026", "abcde",
+        "٤", "\u{212a}", "\u{017f}",
     ];
     let mut state = 20261211u64;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         state
     };
-    for trial in 0..1000 {
+    for trial in 0..2000 {
         let parts = 2 + (next_u64() % 10) as usize;
         let mut s = String::new();
         for _ in 0..parts {
@@ -1796,4 +2264,607 @@ fn test_mask_sensitive_differential_parity_and_remaining_edge_cases() {
         }
     }
 }
+
+fn encode_zstd_raw_frame_window_log_28(payload: &[u8]) -> Vec<u8> {
+    // RFC 8878 Zstandard frame:
+    // Magic (0xFD2FB528 LE) + FHD (0x00: Window_Descriptor present, no checksum/dict/FCS)
+    // + Window_Descriptor (Exponent = 28 - 10 = 18 => 18 << 3 = 0x90 => 256 MiB window)
+    // + Raw_Block header (Last_Block=1, Block_Type=0, Block_Size=payload.len()) + raw payload.
+    let mut out = Vec::with_capacity(9 + payload.len());
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x90]);
+    let block_hdr = 1u32 | ((payload.len() as u32) << 3);
+    out.push((block_hdr & 0xFF) as u8);
+    out.push(((block_hdr >> 8) & 0xFF) as u8);
+    out.push(((block_hdr >> 16) & 0xFF) as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn test_native_epoch_precision_and_scale_byte_exact_parity() {
+    // TestNativeEpochPrecision (variants_test.go): test both parsed JSON Value numbers and stamp_str
+    for s in [
+        "1700000000.003001002",
+        "1700000000003.001002",
+        "1700000000003001.002",
+        "1700000000003001002",
+    ] {
+        let val: Value = serde_json::from_str(s).unwrap();
+        assert_eq!(
+            crate::session::stamp(Some(&val)),
+            "2023-11-14T22:13:20.003001002Z",
+            "JSON number {s}"
+        );
+        assert_eq!(
+            stamp_str(s),
+            "2023-11-14T22:13:20.003001002Z",
+            "stamp_str {s}"
+        );
+    }
+
+    // TestScaleSessionInputByteExactParity (scale_sessioninput_bench_test.go)
+    let no_split = ReadOptions {
+        no_split: true,
+        ..Default::default()
+    };
+
+    // 1. 2-file 24-turn Codex directory
+    let codex_tmp = TempDir::new();
+    for s_idx in 0..2 {
+        let mut sb = String::new();
+        let ws = format!("/workspace/proj-{:02}", s_idx % 10);
+        sb.push_str(&format!(
+            "{{\"type\":\"session_meta\",\"timestamp\":\"2026-12-11T00:00:00Z\",\"payload\":{{\"id\":\"codex-sess-{s_idx:03}\",\"cwd\":\"{ws}\",\"git\":{{\"branch\":\"main\"}},\"model\":\"gpt-5\"}}}}\n"
+        ));
+        for turn in 0..24 {
+            let ts_u = format!("2026-12-11T01:{turn:02}:00Z");
+            let ts_a = format!("2026-12-11T01:{turn:02}:05Z");
+            sb.push_str(&format!(
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{ts_u}\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{ts_u}\",\"payload\":{{\"type\":\"user_message\",\"id\":\"u-{s_idx:03}-{turn:02}\",\"message\":\"请分析批次 {s_idx} 轮次 {turn} 的索引吞吐与内存分配曲线，定位潜在瓶颈。\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{ts_a}\",\"payload\":{{\"type\":\"agent_message\",\"id\":\"a-{s_idx:03}-{turn:02}\",\"message\":\"已完成批次 {s_idx} 轮次 {turn} 的剖析：单遍扫描替代多遍 NFA 后分配显著下降。\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{ts_a}\",\"payload\":{{\"type\":\"task_complete\"}}}}\n"
+            ));
+        }
+        for _ in 0..3 {
+            sb.push_str(
+                "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-11T02:00:00Z\",\"payload\":{\"type\":\"token_count\",\"total\":1024}}\n",
+            );
+        }
+        fixture(
+            codex_tmp.path(),
+            &format!("rollout-2026-12-11-{s_idx:03}.jsonl"),
+            &sb,
+        );
+    }
+    let codex_res = read_paths_with_options("codex", &[codex_tmp.path()], &no_split).unwrap();
+    assert_eq!(codex_res.sessions.len(), 2);
+    assert_eq!(codex_res.sessions[0].records.len(), 48);
+    let r0 = &codex_res.sessions[0].records[0];
+    assert!(r0.byte_offset > 0);
+    assert!(r0.byte_len > 0);
+    assert_eq!(r0.line_no, 3);
+    assert_eq!(r0.role, "user");
+
+    // 2. 100-line single long Codex file ReadFromOffset delta
+    let long_tmp = TempDir::new();
+    let mut base_sb = String::from(
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-11T00:00:00Z\",\"payload\":{\"id\":\"codex-long\",\"cwd\":\"/workspace/long\",\"git\":{\"branch\":\"main\"}}}\n",
+    );
+    let turns = ((100usize - 1) / 4).max(1);
+    for turn in 0..turns {
+        let ts = format!("2026-12-11T03:{:02}:{:02}Z", (turn / 60) % 24, turn % 60);
+        base_sb.push_str(&format!(
+            "{{\"type\":\"event_msg\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+             {{\"type\":\"event_msg\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"user_message\",\"id\":\"lu-{turn}\",\"message\":\"Turn {turn} user request checking tail offset reader scaling.\"}}}}\n\
+             {{\"type\":\"event_msg\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"agent_message\",\"id\":\"la-{turn}\",\"message\":\"Turn {turn} assistant reply confirming constant-time tail read.\"}}}}\n\
+             {{\"type\":\"event_msg\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"task_complete\"}}}}\n"
+        ));
+    }
+    let base_off = base_sb.len() as i64;
+    let base_lines = base_sb.bytes().filter(|&b| b == b'\n').count();
+    let tail = "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-11T23:59:00Z\",\"payload\":{\"type\":\"task_started\"}}\n\
+                {\"type\":\"event_msg\",\"timestamp\":\"2026-12-11T23:59:01Z\",\"payload\":{\"type\":\"user_message\",\"id\":\"tail-u\",\"message\":\"Appended tail user turn with CJK 增量同步校验.\"}}\n\
+                {\"type\":\"event_msg\",\"timestamp\":\"2026-12-11T23:59:02Z\",\"payload\":{\"type\":\"agent_message\",\"id\":\"tail-a\",\"message\":\"Appended tail assistant response verified.\"}}\n\
+                {\"type\":\"event_msg\",\"timestamp\":\"2026-12-11T23:59:03Z\",\"payload\":{\"type\":\"task_complete\"}}\n";
+    let long_path = fixture(long_tmp.path(), "rollout-long.jsonl", &format!("{base_sb}{tail}"));
+    let off_res = read_from_offset("codex", &long_path, base_off, base_lines, &no_split).unwrap();
+    assert!(!off_res.fell_back_full);
+    assert_eq!(off_res.result.sessions.len(), 1);
+    assert_eq!(off_res.result.sessions[0].records.len(), 2);
+    assert!(off_res.result.sessions[0].records[0].byte_offset > base_off);
+    assert_eq!(off_res.line_count, base_lines + 4);
+
+    // 3. 20-line Claude tree determinism
+    let claude_tmp = TempDir::new();
+    let mut claude_sb = String::new();
+    let mut prev = String::new();
+    for i in 0..20usize {
+        let id = format!("msg-{i:05}");
+        let ts = format!("2026-12-11T04:{:02}:{:02}Z", (i / 60) % 24, i % 60);
+        if i % 2 == 0 {
+            claude_sb.push_str(&format!(
+                "{{\"type\":\"user\",\"uuid\":\"{id}\",\"parentUuid\":\"{prev}\",\"sessionId\":\"claude-scale\",\"cwd\":\"/workspace/claude\",\"gitBranch\":\"feat/perf\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"user\",\"content\":\"Claude turn {i}: 检查消息树节点父子链表回溯复杂度。\"}}}}\n"
+            ));
+        } else {
+            claude_sb.push_str(&format!(
+                "{{\"type\":\"assistant\",\"uuid\":\"{id}\",\"parentUuid\":\"{prev}\",\"sessionId\":\"claude-scale\",\"timestamp\":\"{ts}\",\"message\":{{\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"text\":\"internal\"}},{{\"type\":\"text\",\"text\":\"Claude reply {i}: 活跃分支节点解析正常。\"}}]}}}}\n"
+            ));
+        }
+        prev = id;
+    }
+    let claude_path = fixture(claude_tmp.path(), "claude-session.jsonl", &claude_sb);
+    let claude_res1 = read_paths_with_options("claude", &[&claude_path], &no_split).unwrap();
+    let claude_res2 = read_paths_with_options("claude", &[&claude_path], &no_split).unwrap();
+    assert_eq!(claude_res1, claude_res2);
+    assert_eq!(claude_res1.sessions[0].records.len(), 20);
+
+    // 4. 3-session OpenClaw zstd SQLite DB
+    let sql_tmp = TempDir::new();
+    let claw_db = sql_tmp.path().join("main-agent.sqlite");
+    {
+        let conn = Connection::open(&claw_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB);",
+        )
+        .unwrap();
+        let mut idx = 0usize;
+        for s in 0..3 {
+            let sid = format!("claw-sess-{s:03}");
+            for seq in 0..10usize {
+                let role = if idx % 2 == 1 { "assistant" } else { "user" };
+                let raw = format!(
+                    "{{\"type\":\"message\",\"id\":\"ev-{idx:04}\",\"timestamp\":\"2026-12-11T05:{:02}:{:02}Z\",\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"OpenClaw zstd event {idx}: 压缩事件流反序列化与解码池复用验证。\"}}]}}}}",
+                    (idx / 60) % 24,
+                    idx % 60
+                );
+                let blob = zstd::stream::encode_all(raw.as_bytes(), 3).unwrap();
+                conn.execute(
+                    "INSERT INTO transcript_events(session_id,seq,event_json,event_zstd) VALUES (?1,?2,'',?3)",
+                    rusqlite::params![sid, seq as i64, blob],
+                )
+                .unwrap();
+                idx += 1;
+            }
+        }
+    }
+    let claw_res = read_paths_with_options("openclaw", &[&claw_db], &no_split).unwrap();
+    assert_eq!(claw_res.sessions.len(), 3);
+    assert_eq!(claw_res.sessions[0].records.len(), 10);
+
+    // 5. 3-session OpenCode session_message SQLite DB
+    let oc_db = sql_tmp.path().join("opencode.db");
+    {
+        let conn = Connection::open(&oc_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY); \
+             CREATE TABLE session_message (session_id TEXT, seq INTEGER, id TEXT, type TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        for s in 0..3 {
+            let sid = format!("oc-sess-{s:03}");
+            conn.execute("INSERT INTO session(id) VALUES (?1)", [&sid]).unwrap();
+            for seq in 0..10i64 {
+                let (typ, data) = if seq % 2 == 1 {
+                    (
+                        "assistant",
+                        format!(
+                            "{{\"finish\":\"stop\",\"time\":{{\"completed\":1765450000}},\"content\":[{{\"type\":\"text\",\"text\":\"OpenCode reply {s}-{seq}: 状态正常。\"}}]}}"
+                        ),
+                    )
+                } else {
+                    (
+                        "user",
+                        format!(
+                            "{{\"content\":[{{\"type\":\"text\",\"text\":\"OpenCode session {s} msg {seq}: 读取结构化会话消息。\"}}]}}"
+                        ),
+                    )
+                };
+                conn.execute(
+                    "INSERT INTO session_message(session_id,seq,id,type,time_created,data) VALUES (?1,?2,?3,?4,?5,?6)",
+                    rusqlite::params![
+                        sid,
+                        seq,
+                        format!("ocm-{s:03}-{seq:02}"),
+                        typ,
+                        1765450000i64 + seq,
+                        data,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let oc_res = read_paths_with_options("opencode", &[&oc_db], &no_split).unwrap();
+    assert_eq!(oc_res.sessions.len(), 3);
+    assert_eq!(oc_res.sessions[0].records.len(), 10);
+
+    // 6. 3-session Goose messages SQLite DB
+    let goose_db = sql_tmp.path().join("sessions.db");
+    {
+        let conn = Connection::open(&goose_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT); \
+             CREATE TABLE messages (session_id TEXT, id TEXT, role TEXT, created_timestamp INTEGER, content_json TEXT, metadata_json TEXT);",
+        )
+        .unwrap();
+        for s in 0..3 {
+            let sid = format!("goose-sess-{s:03}");
+            conn.execute("INSERT INTO sessions(id,parent_session_id) VALUES (?1,NULL)", [&sid])
+                .unwrap();
+            for seq in 0..10i64 {
+                let role = if seq % 2 == 1 { "assistant" } else { "user" };
+                let cjson = format!(
+                    "[{{\"type\":\"text\",\"text\":\"Goose session {s} message {seq}: 本地 SQLite 会话读取验证。\"}}]"
+                );
+                conn.execute(
+                    "INSERT INTO messages(session_id,id,role,created_timestamp,content_json,metadata_json) VALUES (?1,?2,?3,?4,?5,'{\"userVisible\":true}')",
+                    rusqlite::params![
+                        sid,
+                        format!("gm-{s:03}-{seq:02}"),
+                        role,
+                        1765460000i64 + seq,
+                        cjson,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let goose_res = read_paths_with_options("goose", &[&goose_db], &no_split).unwrap();
+    assert_eq!(goose_res.sessions.len(), 3);
+    assert_eq!(goose_res.sessions[0].records.len(), 10);
+}
+
+#[test]
+fn test_phase3_forensic_audit_regressions() {
+    let tmp = TempDir::new();
+
+    // Item 2 & Item 3: Lone UTF-16 surrogates (\uD800..\uDFFF) + Unicode blank lines (\x0b, \u0085, \u00a0, \u3000)
+    let lone_surrogate_jsonl = concat!(
+        "{\"type\":\"session\",\"id\":\"surr-1\",\"cwd\":\"..\"}\n",
+        "\x0b\n",
+        "\u{0085}\n",
+        "\u{00a0} \t\n",
+        "\u{3000}\n",
+        "{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"truncated \\ud83d log and lone low \\udc00 plus valid pair \\ud83d\\ude00 and literal \\\\ud83d\"}}\n",
+        "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{\"role\":\"assistant\",\"content\":\"subsequent line preserved\"}}\n"
+    );
+    let surr_path = fixture(tmp.path(), "surr/opaque.jsonl", lone_surrogate_jsonl);
+    let surr_res = check_read("openclaw", &surr_path);
+    assert!(
+        surr_res.diagnostics.is_empty(),
+        "expected zero diagnostics on lone surrogate + Unicode blank lines: {:?}",
+        surr_res.diagnostics
+    );
+    assert_eq!(surr_res.sessions.len(), 1);
+    assert_eq!(
+        surr_res.sessions[0].project_name, "..",
+        "Item 8a: cwd '..' should set projectName '..'"
+    );
+    assert_eq!(
+        dialogue(&surr_res),
+        "user: truncated \u{fffd} log and lone low \u{fffd} plus valid pair 😀 and literal \\ud83d\nassistant: subsequent line preserved"
+    );
+
+    // Item 4: Zstd 256 MiB decoder window limit (windowLog = 28) in .jsonl.zst and SQLite compressed blobs
+    let zst_line = br#"{"type":"session","id":"z28"}
+{"type":"message","id":"u","message":{"role":"user","content":"zstd window 28 file"}}
+{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":"zstd window 28 reply"}}
+"#;
+    let zst_frame = encode_zstd_raw_frame_window_log_28(zst_line);
+    let zst_path = fixture_bytes(tmp.path(), "z28/session.jsonl.zst", &zst_frame);
+    let zst_res = check_read("openclaw", &zst_path);
+    assert_eq!(
+        dialogue(&zst_res),
+        "user: zstd window 28 file\nassistant: zstd window 28 reply"
+    );
+
+    let zst_db = tmp.path().join("z28_events.sqlite");
+    {
+        let conn = Connection::open(&zst_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcript_events(session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB);",
+        )
+        .unwrap();
+        let ev_frame = encode_zstd_raw_frame_window_log_28(
+            br#"{"id":"a","type":"message","message":{"role":"assistant","content":"zstd window 28 sqlite"}}"#,
+        );
+        conn.execute(
+            "INSERT INTO transcript_events VALUES ('w28', 0, NULL, ?1)",
+            [&ev_frame],
+        )
+        .unwrap();
+    }
+    let zst_db_res = check_read("openclaw", &zst_db);
+    assert_eq!(dialogue(&zst_db_res), "assistant: zstd window 28 sqlite");
+
+    // Item 5: Dotfile extension handling (/.jsonl and /.db matching Go filepath.Ext)
+    let dot_jsonl = fixture(
+        tmp.path(),
+        "dotjsonl/.jsonl",
+        "{\"type\":\"session\",\"id\":\"dot-j\"}\n\
+         {\"type\":\"message\",\"id\":\"u\",\"message\":{\"role\":\"user\",\"content\":\"from .jsonl dotfile\"}}\n\
+         {\"type\":\"message\",\"id\":\"a\",\"parentId\":\"u\",\"message\":{\"role\":\"assistant\",\"content\":\"dotfile reply\"}}\n",
+    );
+    let dot_j_res = check_read("openclaw", &dot_jsonl);
+    assert_eq!(
+        dialogue(&dot_j_res),
+        "user: from .jsonl dotfile\nassistant: dotfile reply"
+    );
+
+    let dot_db = tmp.path().join("dotdb").join(".db");
+    fs::create_dir_all(dot_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&dot_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcript_events(session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB); \
+             INSERT INTO transcript_events VALUES ('dot-s', 0, '{\"id\":\"a\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"from .db dotfile\"}}', NULL);",
+        )
+        .unwrap();
+    }
+    let dot_db_res = check_read("openclaw", &dot_db);
+    assert_eq!(dialogue(&dot_db_res), "assistant: from .db dotfile");
+
+    // Item 6: .zstd / .zst suffix stripping order (Go strips .zstd first, then .zst)
+    assert!(matches_file("codex", "rollout-1.jsonl.zst.zstd"));
+    assert!(!matches_file("codex", "rollout-1.jsonl.zstd.zst"));
+    assert_eq!(
+        crate::formats::plain_name("session.v4.jsonl.zst.zstd"),
+        "session.v4.jsonl"
+    );
+    assert_eq!(
+        crate::formats::plain_name("session.v4.jsonl.zstd.zst"),
+        "session.v4.jsonl.zstd"
+    );
+
+    // Item 7: stamp_str Go time.Parse 3-layout parity
+    assert_eq!(stamp_str("2026-01-02 15:04:05Z"), "");
+    assert_eq!(stamp_str("2026-01-02 15:04:05+08:00"), "");
+    assert_eq!(stamp_str("2026-01-02t15:04:05+08:00"), "");
+    assert_eq!(stamp_str("2026-01-02T15:04:05z"), "");
+    assert_eq!(stamp_str("2026-01-02T15:04:60Z"), "");
+    assert_eq!(stamp_str("2026-01-02 15:04:60"), "");
+    assert_eq!(stamp_str("2026-01-02T5:04:05Z"), "2026-01-02T05:04:05Z");
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05,123Z"),
+        "2026-01-02T15:04:05.123Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05+24:00"),
+        "2026-01-01T15:04:05Z"
+    );
+
+    // Item 8b, 8c, 8d: Pi branchedFrom "/tmp/a/..", folder_at("/", ...), and clean_windows("C:")
+    let pi_path = fixture(
+        tmp.path(),
+        "pi/child.jsonl",
+        "{\"type\":\"session\",\"id\":\"pi-child\",\"branchedFrom\":\"/tmp/a/..\"}\n\
+         {\"type\":\"message\",\"id\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"pi branch\"}}\n",
+    );
+    let pi_res = check_read("pi", &pi_path);
+    assert_eq!(pi_res.sessions[0].parents.len(), 1);
+    assert_eq!(pi_res.sessions[0].parents[0].session_id, "..");
+    assert_eq!(crate::native_paths::folder_at("/", 1), "/");
+    assert_eq!(crate::native_paths::folder_at("/", 2), "/");
+    assert_eq!(crate::native_paths::folder_at("/", 3), "/");
+    assert_eq!(fileidentity::clean_windows("C:"), "C:.");
+    assert_eq!(fileidentity::clean_windows(r"C:a\.."), "C:.");
+
+    // Item 9: Vibe "userDisplayContent": null falls back to p._meta["vibe.userDisplayContent"]
+    let vibe_root = tmp.path().join("vibe_null");
+    let vibe_base = vibe_root.join("unified").join("friday");
+    let vibe_chunk = r#"[{"id":"u","type":"message","role":"user","content":[{"type":"text","text":"HIDDEN SYSTEM PROMPT","_meta":{"vibe.userDisplayContent":{"content":[{"type":"text","text":"clean display prompt"}]}}}],"userDisplayContent":null},{"id":"a","type":"message","role":"assistant","content":"vibe reply"}]"#;
+    let vibe_hash = sha256_text(vibe_chunk.as_bytes());
+    fixture(&vibe_base, &format!("chunks/{vibe_hash}.json"), &format!("{vibe_chunk}\n"));
+    let vibe_gen = "0000000000000001";
+    let vibe_manifest = format!(
+        "{{\"manifest_version\":1,\"session_id\":\"friday\",\"projection_state\":{{\"chunks\":[\"{vibe_hash}\"]}}}}"
+    );
+    fixture(
+        &vibe_base,
+        &format!("generations/{vibe_gen}/manifest.json"),
+        &format!("{vibe_manifest}\n"),
+    );
+    fixture(
+        &vibe_base,
+        &format!("generations/{vibe_gen}/projection-state.json"),
+        r#"{"projection_state_version":1,"snapshot":{"session":{"id":"friday"}}}"#,
+    );
+    fixture(
+        &vibe_base,
+        "CURRENT",
+        &format!(
+            "{{\"generation\":\"{vibe_gen}\",\"manifest_sha256\":\"{}\",\"store_format\":\"mistral.vibe.unified-session-store/v1\",\"session_id\":\"friday\"}}",
+            sha256_text(vibe_manifest.as_bytes())
+        ),
+    );
+    let vibe_res = check_read("vibe", &vibe_root);
+    assert_eq!(
+        dialogue(&vibe_res),
+        "user: clean display prompt\nassistant: vibe reply"
+    );
+
+    // Item 10: Codex legacy rollout replay suppression when parent has "payload": null
+    let p_null_id = "33333333-3333-4333-8333-333333333333";
+    let c_null_id = "44444444-4444-4444-8444-444444444444";
+    let shared_null = concat!(
+        "{\"type\":\"custom_marker\",\"payload\":null}\n",
+        "\u{00a0}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"parent-secret\"}}\n"
+    );
+    let p_null = fixture(
+        tmp.path(),
+        &format!("null_lineage/rollout-{p_null_id}.jsonl"),
+        &format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{p_null_id}\"}}}}\n{shared_null}"),
+    );
+    let c_null = fixture(
+        tmp.path(),
+        &format!("null_lineage/rollout-{c_null_id}.jsonl"),
+        &format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c_null_id}\",\"forked_from_id\":\"{p_null_id}\"}}}}\n\
+             {{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{p_null_id}\"}}}}\n\
+             {shared_null}\
+             {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"child-public\"}}}}\n"
+        ),
+    );
+    let null_joined = read_paths("codex", &[&p_null, &c_null]).unwrap();
+    assert!(null_joined.diagnostics.is_empty());
+    let c_sess = null_joined
+        .sessions
+        .iter()
+        .find(|s| s.id == c_null_id)
+        .unwrap();
+    assert_eq!(c_sess.records.len(), 1);
+    assert_eq!(c_sess.records[0].content, "child-public");
+
+    // Item 11a & Round 2 Item 3a: Cursor SQLite cursorDiskKV BLOB key vs TEXT key + BLOB value
+    // Go modernc.org/sqlite builds with SQLITE_LIKE_DOESNT_MATCH_BLOBS, so BLOB keys yield 0 sessions,
+    // while TEXT keys with BLOB values work cleanly.
+    let blob_cur = tmp.path().join("blob_cursor").join("state.vscdb");
+    fs::create_dir_all(blob_cur.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&blob_cur).unwrap();
+        conn.execute_batch("CREATE TABLE cursorDiskKV (key BLOB, value BLOB);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+            rusqlite::params![
+                b"composerData:blob-ignored".as_slice(),
+                br#"{"conversation":[{"bubbleId":"b0","type":1,"text":"ignored"},{"bubbleId":"b0a","type":2,"text":"ignored"}]}"#.as_slice(),
+            ],
+        )
+        .unwrap();
+    }
+    let blob_only_res = check_read("cursor-ide", &blob_cur);
+    assert!(
+        blob_only_res.sessions.is_empty(),
+        "BLOB key must not match LIKE under SQLITE_LIKE_DOESNT_MATCH_BLOBS"
+    );
+    {
+        let conn = Connection::open(&blob_cur).unwrap();
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+            rusqlite::params![
+                "composerData:text-key-blob-val",
+                br#"{"conversation":[{"bubbleId":"b1","type":1,"text":"text key user"},{"bubbleId":"b2","type":2,"text":"blob val reply"}]}"#.as_slice(),
+            ],
+        )
+        .unwrap();
+    }
+    let text_key_res = check_read("cursor-ide", &blob_cur);
+    assert_eq!(text_key_res.sessions.len(), 1);
+    assert_eq!(
+        dialogue(&text_key_res),
+        "user: text key user\nassistant: blob val reply"
+    );
+
+    // Round 2 Item 3b: Non-UTF-8 plain-text SQLite columns (e.g. hermes messages.content)
+    let hermes_db = tmp.path().join("hermes_lossy").join("state.db");
+    fs::create_dir_all(hermes_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&hermes_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (session_id TEXT, id TEXT, role TEXT, timestamp TEXT, content BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('h1', 'm1', 'user', '2026-01-02T15:04:05Z', ?1), ('h1', 'm2', 'assistant', '2026-01-02T15:04:06Z', ?2)",
+            rusqlite::params![
+                b"hello \xff world".as_slice(),
+                b"[{\"type\":\"text\",\"text\":\"bad \xff json array stays raw\"}]".as_slice(),
+            ],
+        )
+        .unwrap();
+    }
+    let hermes_res = check_read("hermes", &hermes_db);
+    assert_eq!(hermes_res.sessions.len(), 1);
+    assert_eq!(
+        dialogue(&hermes_res),
+        "user: hello \u{fffd} world\nassistant: [{\"type\":\"text\",\"text\":\"bad \u{fffd} json array stays raw\"}]"
+    );
+
+    // Round 2 Item 1: Timestamp fractional seconds > 9 digits (truncation, never rounding)
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05.1234567891Z"),
+        "2026-01-02T15:04:05.123456789Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05.1234567899Z"),
+        "2026-01-02T15:04:05.123456789Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05.0000000001Z"),
+        "2026-01-02T15:04:05Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05.1234567891"),
+        "2026-01-02T15:04:05.123456789Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02 15:04:05.1234567891"),
+        "2026-01-02T15:04:05.123456789Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05,1234567891Z"),
+        "2026-01-02T15:04:05.123456789Z"
+    );
+    assert_eq!(
+        stamp_str("2026-01-02T15:04:05.1234567891+02:00"),
+        "2026-01-02T13:04:05.123456789Z"
+    );
+
+    // Item 11b: Exports ZIP archive with internal "//" path (is_local_zip_path)
+    assert!(crate::exports::is_local_zip_path("a//b/responses.json"));
+    assert!(crate::exports::is_local_zip_path("a/./b/responses.json"));
+    assert!(!crate::exports::is_local_zip_path("/a/responses.json"));
+    assert!(!crate::exports::is_local_zip_path("../responses.json"));
+    assert!(!crate::exports::is_local_zip_path("a/../../responses.json"));
+    let zip_slash_path = tmp.path().join("grok_double_slash.zip");
+    {
+        let zf = File::create(&zip_slash_path).unwrap();
+        let mut zw = zip::ZipWriter::new(zf);
+        let zopts = zip::write::SimpleFileOptions::default();
+        zw.start_file("a//b/responses.json", zopts).unwrap();
+        zw.write_all(
+            br#"{"responses":[{"sender":"assistant","responseId":"r1","message":"from double slash zip"}]}"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_slash_res = check_read("grok-web", &zip_slash_path);
+    assert_eq!(dialogue(&zip_slash_res), "assistant: from double slash zip");
+
+    // Item 11c & Round 2 Items 2a–2d: Gemini Takeout HTML5 x/net/html parity
+    // 2a: Without <!DOCTYPE html> (quirks mode), <table> does NOT close <p>; WITH <!DOCTYPE html> (no-quirks), <table> closes <p>.
+    let takeout_quirks = fixture(
+        tmp.path(),
+        "TakeoutQuirks.html",
+        r#"<div class="outer-cell"><div class="header-cell"><p>Gemini Apps<br></p></div><div class="content-cell">Prompted&nbsp;Price &euro;10 &pound;8 &rarr; &times;2 &plusmn;1 caf&eacute; &#x80; &#99999999999999999999; &#xD800;<br>Nov 9, 2026, 9:15:42 PM PST<br><p>First paragraph<table><tr><td>Table cell</td></tr></table></div></div>"#,
+    );
+    let takeout_quirks_res = check_read("gemini-apps", &takeout_quirks);
+    assert_eq!(
+        dialogue(&takeout_quirks_res),
+        "user: Price €10 £8 → ×2 ±1 café € \u{fffd} \u{fffd}\nassistant: First paragraphTable cell"
+    );
+
+    let takeout_std = fixture(
+        tmp.path(),
+        "TakeoutStandard.html",
+        "<!DOCTYPE html><div class=\"outer-cell\"><div class=\"header-cell\"><p>Gemini Apps<br></p></div><div class=\"content-cell\">Prompted&nbsp;Ask<br>Nov 9, 2026, 9:15:42 PM PST<br>\
+         <p>First paragraph<table><tr><td>Table cell</td></tr></table>\
+         <p>Before dd<dd>In dd\
+         <p>crlf1\r\ncrlf2\rcr3</p>\
+         <p>Hel\0lo and &#0;</p>\
+         <p><textarea>a &amp; <b>c</b></textarea></p>\
+         <p>Prefix<textarea>\nhello</textarea></p>\
+         <xmp>a &amp; <b>c</b></xmp></div></div>",
+    );
+    let takeout_std_res = check_read("gemini-apps", &takeout_std);
+    assert_eq!(
+        dialogue(&takeout_std_res),
+        "user: Ask\nassistant: First paragraph\nTable cell\nBefore dd\nIn dd\ncrlf1\ncrlf2\ncr3\nHello and \u{fffd}\na & <b>c</b>\nPrefixhello\na &amp; <b>c</b>"
+    );
+}
+
 

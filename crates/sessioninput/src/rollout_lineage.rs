@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::formats::{plain_name, rollout_name_re};
-use crate::read_engine::{decode_bytes, with_transcript_reader, Scan};
+use crate::read_engine::{
+    decode_bytes, read_line_bounded, trim_go_space_bytes, with_transcript_reader, Scan,
+    MAX_RECORD_BYTES,
+};
 use crate::session::{field, str_at};
 use crate::{Diagnostic, RolloutSet};
 
@@ -73,11 +76,11 @@ impl RolloutIndex {
                 let mut line = Vec::new();
                 loop {
                     line.clear();
-                    let n = br.read_until(b'\n', &mut line)?;
+                    let n = read_line_bounded(&mut br, &mut line, MAX_RECORD_BYTES)?;
                     if n == 0 {
                         break;
                     }
-                    let trimmed = trim_ascii_space(&line);
+                    let trimmed = trim_go_space_bytes(&line);
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -90,6 +93,7 @@ impl RolloutIndex {
                     }
                     let ev = decode_bytes(trimmed)?;
                     let ev_type = str_at(&ev, &["type"]);
+                    let has_payload = ev.as_object().is_some_and(|m| m.contains_key("payload"));
                     let payload = field(&ev, "payload").cloned().unwrap_or(Value::Null);
                     if ev_type == "turn_context" {
                         let tid = str_at(&payload, &["turn_id"]);
@@ -100,7 +104,7 @@ impl RolloutIndex {
                     } else if h.turns.is_empty()
                         && base
                         && ev_type != "session_meta"
-                        && !payload.is_null()
+                        && has_payload
                     {
                         h.legacy.push(record_digest(&ev_type, &payload));
                     }
@@ -117,24 +121,6 @@ impl RolloutIndex {
         self.turns.insert(id.to_string(), final_hist.clone());
         final_hist
     }
-}
-
-fn trim_ascii_space(mut b: &[u8]) -> &[u8] {
-    while let Some(&first) = b.first() {
-        if first.is_ascii_whitespace() {
-            b = &b[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = b.last() {
-        if last.is_ascii_whitespace() {
-            b = &b[..b.len() - 1];
-        } else {
-            break;
-        }
-    }
-    b
 }
 
 pub(crate) fn referenced_fork(p: &Value, ordinal: &str) -> bool {

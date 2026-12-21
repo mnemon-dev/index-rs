@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::envelopes::{tag_body, user_request};
 use crate::formats::{
-    grok_session_name_re, hex32_name_re, plain_name, safe_base, valid_cline_id,
+    go_ext, grok_session_name_re, hex32_name_re, plain_name, safe_base, valid_cline_id,
 };
 use crate::native_paths::{cline_identity, grok_summary_parent};
 use crate::read_engine::{
@@ -148,7 +148,8 @@ impl Scan {
                 }
             }
             "kiro-ide" => {
-                if let Some(stem) = name.strip_suffix(".chat") {
+                if go_ext(&name) == ".chat" {
+                    let stem = name.strip_suffix(".chat").unwrap_or(&name);
                     id = format!("{}:{stem}", self.folder(1));
                 }
             }
@@ -486,9 +487,8 @@ impl Scan {
         let mut files: Vec<PathBuf> = Vec::new();
         for entry in entries {
             let entry = entry?;
-            if entry.file_type()?.is_file()
-                && entry.path().extension().and_then(|s| s.to_str()) == Some("json")
-            {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_file() && go_ext(&fname) == ".json" {
                 files.push(entry.path());
             }
         }
@@ -840,7 +840,7 @@ impl Scan {
                 let mut content = field(e, "content");
                 if str_at(e, &["role"]) == "user" {
                     let mut display = field(e, "userDisplayContent");
-                    if display.is_none() {
+                    if display.is_none_or(|d| d.is_null()) {
                         for p in list_opt(content) {
                             if let Some(m) = field(p, "_meta")
                                 .and_then(|meta| meta.get("vibe.userDisplayContent"))
