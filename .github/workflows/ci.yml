@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked --workspace
+
+      - name: Build release binary and smoke check
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --locked --release --bin mnemon-index
+          ./target/release/mnemon-index --version
+
+  smoke-windows:
+    name: Build & Smoke (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static-CRT release binary
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
+        run: cargo build --locked --release --bin mnemon-index
+
+      - name: Run CLI smoke check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = ".\target\release\mnemon-index.exe"
+          $ver = (& $bin --version).Trim()
+          Write-Host "Built: $ver"
+          if ($ver -notmatch '^mnemon-index version \S+$') {
+            throw "Unexpected version string: $ver"
+          }
+
+          $sample = Join-Path $env:RUNNER_TEMP "mnemon-index-ci-smoke"
+          if (Test-Path $sample) { Remove-Item -Recurse -Force $sample }
+          New-Item -ItemType Directory -Force -Path (Join-Path $sample ".codex\sessions") | Out-Null
+          $lines = @(
+            '{"type":"session_meta","timestamp":"2026-12-04T10:00:00Z","payload":{"id":"demo","cwd":"/sample/project"}}',
+            '{"type":"event_msg","timestamp":"2026-12-04T10:01:00Z","payload":{"type":"task_started"}}',
+            '{"type":"event_msg","timestamp":"2026-12-04T10:01:05Z","payload":{"type":"user_message","id":"m1","message":"SQLite WAL busy timeout"}}',
+            '{"type":"event_msg","timestamp":"2026-12-04T10:01:10Z","payload":{"type":"agent_message","id":"m2","message":"Use 5 seconds."}}',
+            '{"type":"event_msg","timestamp":"2026-12-04T10:01:15Z","payload":{"type":"task_complete"}}'
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $sample ".codex\sessions\rollout-demo.jsonl"), "$lines`n")
+
+          $db = Join-Path $sample "index.db"
+          $syncOut = & $bin sync --agent codex --home $sample --db $db
+          if ($LASTEXITCODE -ne 0) { throw "sync failed" }
+          $searchOut = & $bin search --db $db --scope all --query "SQLite WAL busy timeout" --limit 10
+          if ($LASTEXITCODE -ne 0 -or ($searchOut -join "`n") -notmatch 'session://codex/demo#user/m1') {
+            throw "search failed: $searchOut"
+          }
+          $resOut = & $bin resolve --db $db --uid "session://codex/demo#user/m1"
+          if ($LASTEXITCODE -ne 0 -or ($resOut -join "`n") -notmatch '"status"\s*:\s*"verified"') {
+            throw "resolve failed: $resOut"
+          }

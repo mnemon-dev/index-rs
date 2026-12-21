@@ -1,0 +1,297 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin_amd64
+            os_name: darwin
+            arch_name: amd64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            bin_name: mnemon-index
+            use_zig: false
+          - name: darwin_arm64
+            os_name: darwin
+            arch_name: arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: mnemon-index
+            use_zig: false
+          - name: linux_amd64
+            os_name: linux
+            arch_name: amd64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: mnemon-index
+            use_zig: true
+          - name: linux_arm64
+            os_name: linux
+            arch_name: arm64
+            runner: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            bin_name: mnemon-index
+            use_zig: true
+          - name: windows_amd64
+            os_name: windows
+            arch_name: amd64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: mnemon-index.exe
+            use_zig: false
+          - name: windows_arm64
+            os_name: windows
+            arch_name: arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            bin_name: mnemon-index.exe
+            use_zig: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve MNEMON_VERSION
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW_TAG#v}"
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: could not derive version from tag '$RAW_TAG'" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
+          echo "MNEMON_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        if: ${{ matrix.use_zig }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: ${{ matrix.use_zig }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.os_name }}" = "darwin" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+            export RUSTFLAGS="-D warnings"
+            cargo build --locked --release --target "${{ matrix.target }}" --bin mnemon-index
+          elif [ "${{ matrix.os_name }}" = "linux" ]; then
+            export RUSTFLAGS="-D warnings -C target-feature=+crt-static"
+            cargo zigbuild --locked --release --target "${{ matrix.target }}" --bin mnemon-index
+          else
+            export RUSTFLAGS="-D warnings -C target-feature=+crt-static"
+            cargo build --locked --release --target "${{ matrix.target }}" --bin mnemon-index
+          fi
+
+      - name: Verify macOS Mach-O dylibs & smoke test
+        if: ${{ matrix.os_name == 'darwin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          file "$BIN"
+          otool -L "$BIN"
+          if otool -L "$BIN" | tail -n +2 | grep -iE 'liblzma|libbz2|libzstd|libsqlite|/opt/homebrew|/usr/local'; then
+            echo "ERROR: unexpected third-party dynamic library linked into macOS binary" >&2
+            exit 1
+          fi
+          HOST_ARCH="$(uname -m)"
+          if { [ "${{ matrix.arch_name }}" = "arm64" ] && [ "$HOST_ARCH" = "arm64" ]; } || \
+             { [ "${{ matrix.arch_name }}" = "amd64" ] && [ "$HOST_ARCH" = "x86_64" ]; }; then
+            VER="$("$BIN" --version)"
+            echo "Version output: $VER"
+            test "$VER" = "mnemon-index version ${MNEMON_VERSION}"
+          fi
+
+      - name: Verify Linux static musl ELF & Alpine 3.21 smoke test
+        if: ${{ matrix.os_name == 'linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          file "$BIN"
+          readelf -h "$BIN"
+          readelf -d "$BIN" || true
+          if readelf -d "$BIN" | grep -q '(NEEDED)'; then
+            echo "ERROR: musl binary has unexpected NEEDED shared library entries!" >&2
+            exit 1
+          fi
+          if [ "${{ matrix.arch_name }}" = "arm64" ]; then
+            readelf -h "$BIN" | grep -q 'AArch64'
+          else
+            readelf -h "$BIN" | grep -q 'X86-64'
+            docker run --rm \
+              -e MNEMON_VERSION="${MNEMON_VERSION}" \
+              -v "$PWD/$BIN:/usr/local/bin/mnemon-index:ro" \
+              alpine:3.21 sh -euxc '
+                ver="$(mnemon-index --version)"
+                test "$ver" = "mnemon-index version ${MNEMON_VERSION}"
+                sample="/tmp/quickstart"
+                mkdir -p "$sample/.codex/sessions"
+                printf "%s\n" \
+                  "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-04T10:00:00Z\",\"payload\":{\"id\":\"demo\",\"cwd\":\"/sample/project\"}}" \
+                  "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-04T10:01:00Z\",\"payload\":{\"type\":\"task_started\"}}" \
+                  "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-04T10:01:05Z\",\"payload\":{\"type\":\"user_message\",\"id\":\"m1\",\"message\":\"SQLite WAL busy timeout\"}}" \
+                  "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-04T10:01:10Z\",\"payload\":{\"type\":\"agent_message\",\"id\":\"m2\",\"message\":\"Use 5 seconds.\"}}" \
+                  "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-04T10:01:15Z\",\"payload\":{\"type\":\"task_complete\"}}" \
+                  > "$sample/.codex/sessions/rollout-demo.jsonl"
+                db="$sample/index.db"
+                mnemon-index sync --agent codex --home "$sample" --db "$db" | grep -q "\"messagesWritten\":2"
+                mnemon-index search --db "$db" --scope all --query "SQLite WAL busy timeout" --limit 10 | grep -q "session://codex/demo#user/m1"
+                mnemon-index resolve --db "$db" --uid "session://codex/demo#user/m1" | grep -q "\"status\":\"verified\""
+              '
+          fi
+
+      - name: Verify Windows smoke test
+        if: ${{ matrix.name == 'windows_amd64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\${{ matrix.target }}\release\${{ matrix.bin_name }}"
+          $ver = (& $bin --version).Trim()
+          Write-Host "Version output: $ver"
+          if ($ver -ne "mnemon-index version $env:MNEMON_VERSION") {
+            throw "Expected 'mnemon-index version $env:MNEMON_VERSION', got '$ver'"
+          }
+
+      - name: Package and verify release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PYTHON=python
+          else
+            PYTHON=python3
+          fi
+          "$PYTHON" scripts/package-release.py \
+            --version "${MNEMON_VERSION}" \
+            --os "${{ matrix.os_name }}" \
+            --arch "${{ matrix.arch_name }}" \
+            --binary "$BIN" \
+            --out-dir dist
+          ls -lh dist
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW_TAG#v}"
+          echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
+          echo "MNEMON_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          python3 - "$VERSION" <<'PY'
+          import hashlib
+          from pathlib import Path
+          import sys
+
+          version = sys.argv[1]
+          dist = Path("dist")
+          expected = sorted([
+              f"mnemon-index_{version}_darwin_amd64.tar.gz",
+              f"mnemon-index_{version}_darwin_arm64.tar.gz",
+              f"mnemon-index_{version}_linux_amd64.tar.gz",
+              f"mnemon-index_{version}_linux_arm64.tar.gz",
+              f"mnemon-index_{version}_windows_amd64.zip",
+              f"mnemon-index_{version}_windows_arm64.zip",
+          ])
+          actual = sorted(p.name for p in dist.iterdir() if p.is_file() and p.name != "checksums.txt")
+          if actual != expected:
+              raise SystemExit(f"Archive list mismatch:\n  expected: {expected}\n  actual:   {actual}")
+
+          lines = []
+          for name in expected:
+              digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+              lines.append(f"{digest}  {name}\n")
+          (dist / "checksums.txt").write_text("".join(lines), encoding="utf-8")
+          PY
+
+          cd dist
+          cat checksums.txt
+          sha256sum -c checksums.txt
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber -R "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${RELEASE_TAG}" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "mnemon-index ${RELEASE_TAG}" \
+              --generate-notes
+          fi
+          gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" --json tagName,url,assets

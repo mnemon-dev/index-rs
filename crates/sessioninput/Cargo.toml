@@ -15,6 +15,6 @@ regex = "1"
 thiserror = "2"
 anyhow = "1"
 zstd = "0.13"
-zip = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 parking_lot = "0.12"
