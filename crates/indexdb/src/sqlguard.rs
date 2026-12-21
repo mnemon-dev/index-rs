@@ -19,7 +19,7 @@ use crate::schema::{
 use crate::workspace_scope::WorkspaceFilter;
 use crate::{
     deserialize_null_default, fi_clean_workspace, fi_imported_posix, is_false, is_han, is_zero_i64,
-    is_zero_usize, metadata_mtime_ns, path_inode, IndexError,
+    is_zero_isize, metadata_mtime_ns, path_inode, IndexError,
 };
 
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -32,7 +32,11 @@ const CWD_CACHE_TTL: Duration = Duration::from_millis(250);
 pub struct Scope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<WorkspaceFilter>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub cwd: String,
     #[serde(
         rename = "sessionUids",
@@ -41,11 +45,16 @@ pub struct Scope {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub session_uids: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_false"
+    )]
     pub all: bool,
     #[serde(
         rename = "includeAutomated",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "is_false"
     )]
     pub include_automated: bool,
@@ -268,21 +277,35 @@ pub struct QueryRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub query: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scope: Scope,
     #[serde(
         rename = "sessionUid",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub session_uid: String,
-    #[serde(rename = "minSeq", default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        rename = "minSeq",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_i64"
+    )]
     pub min_seq: i64,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub limit: usize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_isize"
+    )]
+    pub limit: isize,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mode: String,
     #[serde(skip)]
     pub timeout: Duration,
@@ -1272,6 +1295,15 @@ impl Guard {
         }
     }
 
+    pub fn reader_busy_timeout_ms(&self) -> Result<i64, IndexError> {
+        let h = self.acquire_handle()?;
+        let res = h
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0));
+        self.release_handle(h, res.is_err());
+        Ok(res?)
+    }
+
     pub fn watermark(&self, scope: &Scope, timeout: Duration) -> Result<Watermark, IndexError> {
         let opened = self.open_scoped_handle(scope, timeout)?;
         self.release_handle(opened.handle, false);
@@ -1383,8 +1415,8 @@ impl Guard {
         if query.is_empty() || query.len() > 4000 {
             return Err(IndexError::msg("sqlguard search: invalid query length"));
         }
-        let limit = if req.limit > 0 {
-            req.limit.min(200)
+        let limit: usize = if req.limit > 0 {
+            (req.limit as usize).min(200)
         } else {
             20
         };
@@ -1397,8 +1429,8 @@ impl Guard {
         if !req.scope.all && !req.scope.cwd.is_empty() && cwd_variants(&req.scope.cwd).is_empty() {
             return Ok(QueryResult {
                 schema_version: SCHEMA_VERSION,
-                columns: Some(Vec::new()),
-                rows: Some(Vec::new()),
+                columns: None,
+                rows: None,
                 row_count: 0,
                 truncated: false,
                 watermark: wm,
@@ -1439,11 +1471,11 @@ impl Guard {
                 search_docs(hr, &req, query, &en_tokens, &cjk_tokens, limit)
             }
             .map_err(|e| IndexError::msg(format!("sqlguard doc search exec: {e}")))?;
-            let row_count = out_rows.len();
+            let row_count = out_rows.as_ref().map_or(0, Vec::len);
             return Ok(QueryResult {
                 schema_version: SCHEMA_VERSION,
-                columns: Some(cols),
-                rows: Some(out_rows),
+                columns: cols,
+                rows: out_rows,
                 row_count,
                 truncated,
                 watermark: wm,
@@ -1565,7 +1597,7 @@ impl Guard {
                 let _prog = DeadlineProgressGuard::new(&hr.conn, deadline);
                 search_docs(hr, &req, query, &en_tokens, &cjk_tokens, doc_limit)
             };
-            if let Ok((_, doc_rows, _)) = doc_res {
+            if let Ok((_, Some(doc_rows), _)) = doc_res {
                 for dr in doc_rows {
                     let mut src_kind = dr
                         .get("source_kind")
@@ -1860,9 +1892,9 @@ fn search_docs(
     en_toks: &[String],
     cjk_toks: &[String],
     limit: usize,
-) -> Result<(Vec<String>, Vec<Map<String, Value>>, bool), IndexError> {
+) -> Result<(Option<Vec<String>>, Option<Vec<Map<String, Value>>>, bool), IndexError> {
     if !h.has_v3_docs {
-        return Ok((Vec::new(), Vec::new(), false));
+        return Ok((None, None, false));
     }
     let idx = &h.idx_alias;
     let mut cand_parts: Vec<String> = Vec::new();
@@ -1996,7 +2028,8 @@ fn search_docs(
         args.extend(match_args);
         args.push(SqlValue::Integer((limit + 1) as i64));
     }
-    scan_query_rows(&h.conn, &sql_str, &args, limit)
+    let (cols, rows, truncated) = scan_query_rows(&h.conn, &sql_str, &args, limit)?;
+    Ok((Some(cols), Some(rows), truncated))
 }
 
 fn value_ref_to_json(v: ValueRef<'_>) -> Value {

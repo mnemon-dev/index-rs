@@ -12,30 +12,43 @@ use crate::schema::{
     content_sha256, ArcVecLines, CachedDocLines, CachedReadFile, Store, StoreCache, SCHEMA_VERSION,
 };
 use crate::{
-    deserialize_null_default, fi_inode, is_zero_i32, is_zero_usize, metadata_mtime_ns, IndexError,
+    deserialize_null_default, fi_inode, is_zero_i32, is_zero_isize, is_zero_usize,
+    metadata_mtime_ns, IndexError,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolveRequest {
-    #[serde(rename = "messageUid", default)]
+    #[serde(
+        rename = "messageUid",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub message_uid: String,
     #[serde(
         rename = "startByte",
         default,
-        skip_serializing_if = "is_zero_usize"
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_isize"
     )]
-    pub start_byte: usize,
-    #[serde(rename = "endByte", default, skip_serializing_if = "is_zero_usize")]
-    pub end_byte: usize,
+    pub start_byte: isize,
+    #[serde(
+        rename = "endByte",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_isize"
+    )]
+    pub end_byte: isize,
     #[serde(
         rename = "expectedSha256",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub expected_sha256: String,
     #[serde(
         rename = "contextLines",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "is_zero_i32"
     )]
     pub context_lines: i32,
@@ -280,12 +293,14 @@ impl Store {
             false
         };
 
-        let eb = if req.end_byte == 0 || req.end_byte > res.full_text.len() {
+        let req_sb = req.start_byte.max(0) as usize;
+        let req_eb = req.end_byte.max(0) as usize;
+        let eb = if req_eb == 0 || req_eb > res.full_text.len() {
             res.full_text.len()
         } else {
-            req.end_byte
+            req_eb
         };
-        let sb = req.start_byte.min(eb);
+        let sb = req_sb.min(eb);
         res.start_byte = sb;
         res.end_byte = eb;
         res.quote = slice_bytes_utf8_safe(&res.full_text, sb, eb);
@@ -342,7 +357,7 @@ impl Store {
 
         let row_opt = {
             let conn = self.db.lock();
-            conn.query_row(
+            match conn.query_row(
                 "SELECT d.doc_id,d.store_id,d.device_id,d.path,d.uri,d.mime,d.provider,d.workspace_key,d.title,d.updated_at,sec.ordinal,sec.heading_path,sec.start_line,sec.end_line,sec.anchor,sec.meta_json,sec.content_text,sec.content_sha256
 		FROM idx_doc_sections sec JOIN idx_docs d ON d.doc_id=sec.doc_id WHERE sec.section_uid=?1",
                 params![req.message_uid],
@@ -369,7 +384,11 @@ impl Store {
                     ))
                 },
             )
-            .optional()?
+            .optional()
+            {
+                Ok(opt) => opt,
+                Err(_) => return Ok(None),
+            }
         };
 
         let Some((
@@ -463,12 +482,14 @@ impl Store {
         }
         res.source_locator = sl;
 
-        let eb = if req.end_byte == 0 || req.end_byte > res.full_text.len() {
+        let req_sb = req.start_byte.max(0) as usize;
+        let req_eb = req.end_byte.max(0) as usize;
+        let eb = if req_eb == 0 || req_eb > res.full_text.len() {
             res.full_text.len()
         } else {
-            req.end_byte
+            req_eb
         };
-        let sb = req.start_byte.min(eb);
+        let sb = req_sb.min(eb);
         res.start_byte = sb;
         res.end_byte = eb;
         res.quote = slice_bytes_utf8_safe(&res.full_text, sb, eb);

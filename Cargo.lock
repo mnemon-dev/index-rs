@@ -658,6 +658,7 @@ dependencies = [
  "fileidentity",
  "indexdb",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "sessioninput",

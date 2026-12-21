@@ -221,80 +221,116 @@ pub struct SessionInput {
         rename = "SessionUID",
         alias = "sessionUid",
         alias = "session_uid",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub session_uid: String,
-    #[serde(rename = "Agent", alias = "agent", default)]
+    #[serde(
+        rename = "Agent",
+        alias = "agent",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub agent: String,
     #[serde(
         rename = "NativeSessionID",
         alias = "nativeSessionId",
         alias = "native_session_id",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub native_session_id: String,
     #[serde(
         rename = "ParentSessionUID",
         alias = "parentSessionUid",
         alias = "parent_session_uid",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub parent_session_uid: String,
     #[serde(
         rename = "ParentRelation",
         alias = "parentRelation",
         alias = "parent_relation",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub parent_relation: String,
     #[serde(
         rename = "OriginKind",
         alias = "originKind",
         alias = "origin_kind",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub origin_kind: String,
-    #[serde(rename = "Title", alias = "title", default)]
+    #[serde(
+        rename = "Title",
+        alias = "title",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub title: String,
     #[serde(
         rename = "ProjectName",
         alias = "projectName",
         alias = "project_name",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub project_name: String,
-    #[serde(rename = "CWD", alias = "cwd", default)]
+    #[serde(
+        rename = "CWD",
+        alias = "cwd",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub cwd: String,
     #[serde(
         rename = "GitBranch",
         alias = "gitBranch",
         alias = "git_branch",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub git_branch: String,
     #[serde(
         rename = "PrimaryModel",
         alias = "primaryModel",
         alias = "primary_model",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub primary_model: String,
-    #[serde(rename = "Status", alias = "status", default)]
+    #[serde(
+        rename = "Status",
+        alias = "status",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub status: String,
     #[serde(
         rename = "DeviceID",
         alias = "deviceId",
         alias = "device_id",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub device_id: String,
-    #[serde(rename = "StoreID", alias = "storeId", alias = "store_id", default)]
+    #[serde(
+        rename = "StoreID",
+        alias = "storeId",
+        alias = "store_id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub store_id: String,
     #[serde(
         rename = "WorkspaceKey",
         alias = "workspaceKey",
         alias = "workspace_key",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub workspace_key: String,
     #[serde(
@@ -341,54 +377,71 @@ pub struct MessageInput {
         rename = "MessageUID",
         alias = "messageUid",
         alias = "message_uid",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub message_uid: String,
     #[serde(
         rename = "NativeMsgID",
         alias = "nativeMsgId",
         alias = "native_msg_id",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub native_msg_id: String,
-    #[serde(rename = "Role", alias = "role", default)]
+    #[serde(
+        rename = "Role",
+        alias = "role",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub role: String,
     #[serde(
         rename = "TurnKind",
         alias = "turnKind",
         alias = "turn_kind",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub turn_kind: String,
     #[serde(
         rename = "CreatedAt",
         alias = "createdAt",
         alias = "created_at",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub created_at: String,
     #[serde(
         rename = "DialogueText",
         alias = "dialogueText",
         alias = "dialogue_text",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub dialogue_text: String,
     #[serde(
         rename = "LocatorKind",
         alias = "locatorKind",
         alias = "locator_kind",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub locator_kind: String,
     #[serde(
         rename = "SourceLocator",
         alias = "sourceLocator",
         alias = "source_locator",
-        default
+        default,
+        deserialize_with = "deserialize_null_default"
     )]
     pub source_locator: String,
-    #[serde(rename = "Ordinal", alias = "ordinal", default)]
+    #[serde(
+        rename = "Ordinal",
+        alias = "ordinal",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub ordinal: i32,
 }
 
@@ -582,7 +635,7 @@ impl Store {
         let path = resolve_store_path(path)?;
         if let Some(parent) = Path::new(&path).parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
+                crate::create_dir_all_0700(parent)
                     .map_err(|e| IndexError::msg(format!("create index dir: {e}")))?;
             }
         }
@@ -1146,7 +1199,7 @@ impl Store {
         Ok(rep)
     }
 
-    pub(crate) fn restore_log_times(
+    pub fn restore_log_times(
         &self,
         cp: &FileCheckpoint,
         version: i32,

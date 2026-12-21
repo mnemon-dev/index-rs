@@ -108,7 +108,7 @@ impl CancelToken {
     }
 }
 
-pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -125,8 +125,49 @@ pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_zero_isize(v: &isize) -> bool {
+    *v == 0
+}
+
 pub(crate) fn is_zero_i32(v: &i32) -> bool {
     *v == 0
+}
+
+pub(crate) fn create_dir_all_0700(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+pub(crate) fn open_write_truncate_0600(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let fh = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(fh)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+    }
 }
 
 pub(crate) fn is_zero_i64(v: &i64) -> bool {

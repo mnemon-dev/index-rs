@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -17,7 +17,8 @@ use crate::schema::{
 };
 use crate::sqlguard::canonical_cwd;
 use crate::{
-    deserialize_null_default, is_false, is_zero_i64, is_zero_usize, slash_path, IndexError,
+    deserialize_null_default, is_false, is_zero_i64, is_zero_isize, is_zero_usize, slash_path,
+    IndexError,
 };
 
 pub const DDL_SCHEMA_V3_ADDON: &str = "
@@ -117,35 +118,51 @@ CREATE INDEX IF NOT EXISTS idx_route_catalog_dev_kind ON idx_route_catalog(devic
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteStore {
-    #[serde(rename = "storeId", default)]
+    #[serde(
+        rename = "storeId",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub store_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kind: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub name: String,
     #[serde(
         rename = "deviceId",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub device_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub uri: String,
     #[serde(
         rename = "workspaceKey",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub workspace_key: String,
     #[serde(
         rename = "accessMode",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub access_mode: String,
     #[serde(
         rename = "trustLevel",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub trust_level: String,
@@ -155,19 +172,25 @@ pub struct RouteStore {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub config: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub status: String,
     #[serde(
         rename = "itemCount",
         default,
-        skip_serializing_if = "is_zero_usize"
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_isize"
     )]
-    pub item_count: usize,
+    pub item_count: isize,
     #[serde(
         rename = "updatedAt",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub updated_at: String,
@@ -175,49 +198,71 @@ pub struct RouteStore {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteCatalogEntry {
-    #[serde(rename = "catalogId", default)]
+    #[serde(
+        rename = "catalogId",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub catalog_id: String,
-    #[serde(rename = "storeId", default)]
+    #[serde(
+        rename = "storeId",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub store_id: String,
-    #[serde(rename = "itemId", default)]
+    #[serde(
+        rename = "itemId",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub item_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kind: String,
     #[serde(
         rename = "deviceId",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub device_id: String,
     #[serde(
         rename = "workspaceKey",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub workspace_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub title: String,
     #[serde(
         rename = "tagsText",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub tags_text: String,
     #[serde(
         rename = "timeMin",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub time_min: String,
     #[serde(
         rename = "timeMax",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub time_max: String,
     #[serde(
         rename = "trustLevel",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub trust_level: String,
@@ -230,6 +275,7 @@ pub struct RouteCatalogEntry {
     #[serde(
         rename = "updatedAt",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub updated_at: String,
@@ -240,32 +286,59 @@ pub struct DocumentSectionInput {
     #[serde(
         rename = "sectionUid",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub section_uid: String,
-    #[serde(default)]
-    pub ordinal: usize,
-    #[serde(rename = "headingPath", default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ordinal: isize,
+    #[serde(
+        rename = "headingPath",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub heading_path: String,
-    #[serde(rename = "headingLevel", default)]
-    pub heading_level: usize,
-    #[serde(rename = "startLine", default)]
+    #[serde(
+        rename = "headingLevel",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub heading_level: isize,
+    #[serde(
+        rename = "startLine",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub start_line: i32,
-    #[serde(rename = "endLine", default)]
+    #[serde(
+        rename = "endLine",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub end_line: i32,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub anchor: String,
     #[serde(
         rename = "metaJson",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub meta_json: String,
-    #[serde(rename = "contentText", default)]
+    #[serde(
+        rename = "contentText",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub content_text: String,
     #[serde(
         rename = "contentSha256",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub content_sha256: String,
@@ -273,63 +346,106 @@ pub struct DocumentSectionInput {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocumentInput {
-    #[serde(rename = "docId", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "docId",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub doc_id: String,
     #[serde(
         rename = "deviceId",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub device_id: String,
-    #[serde(rename = "storeId", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "storeId",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub store_id: String,
     #[serde(
         rename = "storeKind",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub store_kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub uri: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mime: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub provider: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub title: String,
     #[serde(
         rename = "frontmatterJson",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub frontmatter_json: String,
     #[serde(
         rename = "tagsText",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub tags_text: String,
     #[serde(
         rename = "workspaceKey",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub workspace_key: String,
     #[serde(
         rename = "contentSha256",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub content_sha256: String,
-    #[serde(rename = "mtimeNs", default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        rename = "mtimeNs",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_i64"
+    )]
     pub mtime_ns: i64,
-    #[serde(rename = "sizeBytes", default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        rename = "sizeBytes",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_i64"
+    )]
     pub size_bytes: i64,
     #[serde(
         rename = "rawMarkdown",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub raw_markdown: String,
@@ -339,11 +455,16 @@ pub struct DocumentInput {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub sections: Vec<DocumentSectionInput>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_false"
+    )]
     pub deleted: bool,
     #[serde(
         rename = "movedFromPath",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub moved_from_path: String,
@@ -354,14 +475,21 @@ pub struct IngestBatch {
     #[serde(
         rename = "deviceId",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub device_id: String,
-    #[serde(rename = "storeId", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "storeId",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub store_id: String,
     #[serde(
         rename = "workspaceKey",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub workspace_key: String,
@@ -386,6 +514,7 @@ pub struct IngestBatch {
     #[serde(
         rename = "fullSessionScan",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "is_false"
     )]
     pub full_session_scan: bool,
@@ -433,17 +562,34 @@ pub struct IngestResult {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ColdArchiveOptions {
-    #[serde(rename = "archiveDir", default)]
+    #[serde(
+        rename = "archiveDir",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub archive_dir: String,
-    #[serde(rename = "beforeTime", default)]
+    #[serde(
+        rename = "beforeTime",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub before_time: String,
-    #[serde(rename = "beforeDays", default)]
+    #[serde(
+        rename = "beforeDays",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub before_days: i32,
-    #[serde(rename = "pruneHot", default)]
+    #[serde(
+        rename = "pruneHot",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub prune_hot: bool,
     #[serde(
         rename = "deviceId",
         default,
+        deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub device_id: String,
@@ -676,9 +822,9 @@ pub fn parse_markdown_sections(
         };
         sections.push(DocumentSectionInput {
             section_uid: String::new(),
-            ordinal: sections.len() + 1,
+            ordinal: (sections.len() + 1) as isize,
             heading_path: hp,
-            heading_level: cur_level,
+            heading_level: cur_level as isize,
             start_line: cur_start_line,
             end_line: cur_start_line.max(end_line),
             anchor: String::new(),
@@ -825,7 +971,7 @@ pub(crate) fn make_doc_id(device_id: &str, store_id: &str, path: &str) -> String
     )
 }
 
-pub(crate) fn make_section_uid(doc_id: &str, ordinal: usize, heading_path: &str) -> String {
+pub(crate) fn make_section_uid(doc_id: &str, ordinal: isize, heading_path: &str) -> String {
     let core = doc_id.strip_prefix("doc:").unwrap_or(doc_id);
     let h = content_sha256(heading_path);
     format!("docsec:{core}:{ordinal}:{}", &h[..8])
@@ -903,7 +1049,7 @@ impl Store {
                 config,
                 enabled: en != 0,
                 status: r.get(10)?,
-                item_count: r.get::<_, i64>(11)?.max(0) as usize,
+                item_count: r.get::<_, i64>(11)? as isize,
                 updated_at: r.get(12)?,
             });
         }
@@ -1307,7 +1453,8 @@ impl Store {
                     let parent = Path::new(doc_path)
                         .parent()
                         .and_then(|p| p.to_str())
-                        .unwrap_or("");
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(".");
                     canonical_cwd(parent)
                 };
                 let mut doc_id = raw_doc.doc_id.trim().to_string();
@@ -1544,7 +1691,11 @@ impl Store {
                 .map_err(|e| IndexError::msg(format!("clear idx_doc_sections {doc_id}: {e}")))?;
 
                 for (i, sec) in sections.iter().enumerate() {
-                    let ord = if sec.ordinal == 0 { i + 1 } else { sec.ordinal };
+                    let ord = if sec.ordinal <= 0 {
+                        (i + 1) as isize
+                    } else {
+                        sec.ordinal
+                    };
                     let sec_uid = if !sec.section_uid.trim().is_empty() {
                         sec.section_uid.trim().to_string()
                     } else {
@@ -1705,7 +1856,7 @@ impl Store {
                 .to_string_lossy()
                 .into_owned()
         };
-        fs::create_dir_all(&archive_dir)
+        crate::create_dir_all_0700(Path::new(&archive_dir))
             .map_err(|e| IndexError::msg(format!("create archive dir: {e}")))?;
 
         #[derive(Serialize)]
@@ -1795,11 +1946,7 @@ impl Store {
             .to_string_lossy()
             .into_owned();
 
-        let fh = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&out_path)?;
+        let fh = crate::open_write_truncate_0600(Path::new(&out_path))?;
         let zw = zstd::stream::write::Encoder::new(fh, 3)?;
         let mut bw = BufWriter::new(zw);
         for r in &to_archive {

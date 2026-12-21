@@ -342,9 +342,9 @@ fn extract_markdown_fast(path: &str, raw: &[u8]) -> (String, String, Vec<Documen
         let e_line = cur_start_line.max(end_line);
         sections.push(DocumentSectionInput {
             section_uid: String::new(),
-            ordinal: sections.len() + 1,
+            ordinal: (sections.len() + 1) as isize,
             heading_path: hp,
-            heading_level: cur_level,
+            heading_level: cur_level as isize,
             start_line: cur_start_line,
             end_line: e_line,
             anchor: format_line_anchor(cur_start_line, e_line),
@@ -509,7 +509,7 @@ fn extract_markdown_fast(path: &str, raw: &[u8]) -> (String, String, Vec<Documen
     (title, tags_text, sections)
 }
 
-fn extract_markdown_or_text(
+pub fn extract_markdown_or_text(
     path: &str,
     mime: &str,
     raw: &[u8],
@@ -558,7 +558,7 @@ fn extract_markdown_or_text(
         if !body.is_empty() {
             secs.push(DocumentSectionInput {
                 section_uid: String::new(),
-                ordinal: secs.len() + 1,
+                ordinal: (secs.len() + 1) as isize,
                 heading_path: title.clone(),
                 heading_level: 0,
                 start_line,
@@ -811,7 +811,7 @@ fn extract_pdf_content(
         let page_no = (i + 1) as i32;
         secs.push(DocumentSectionInput {
             section_uid: String::new(),
-            ordinal: secs.len() + 1,
+            ordinal: (secs.len() + 1) as isize,
             heading_path: format!("{title} · 第 {page_no} 页"),
             heading_level: 0,
             start_line: page_no,
@@ -1203,7 +1203,7 @@ fn extract_pdf_stream_page(data: &[u8], sb: &mut String) -> Option<String> {
     }
 }
 
-pub(crate) fn extract_pdf_pages_pure_rust(raw: &[u8]) -> Vec<String> {
+pub fn extract_pdf_pages_pure_rust(raw: &[u8]) -> Vec<String> {
     let mut pages = Vec::new();
     let mut sb = String::new();
     let mut cursor = 0usize;
@@ -1835,6 +1835,14 @@ fn walk_local_directory(
     seen_paths: &mut HashSet<String>,
     docs: &mut Vec<DocumentInput>,
 ) {
+    if cur_dir == root_dir {
+        let Ok(meta) = fs::symlink_metadata(cur_dir) else {
+            return;
+        };
+        if !meta.file_type().is_dir() {
+            return;
+        }
+    }
     let Ok(rd) = fs::read_dir(cur_dir) else {
         return;
     };
@@ -2264,7 +2272,7 @@ fn scan_sqlite_table_preset(
         let sha = content_sha256(&body);
         out.push(DocumentSectionInput {
             section_uid: String::new(),
-            ordinal: out.len() + 1,
+            ordinal: (out.len() + 1) as isize,
             heading_path,
             heading_level: 0,
             start_line: row_id as i32,
@@ -2360,7 +2368,7 @@ fn scan_sqlite_query(
         let sha = content_sha256(&body);
         out.push(DocumentSectionInput {
             section_uid: String::new(),
-            ordinal: ord,
+            ordinal: ord as isize,
             heading_path: format!("SQLite #{ord_str}"),
             heading_level: 0,
             start_line: ord as i32,
@@ -2572,7 +2580,7 @@ impl Store {
                 config: cfg.cloned().unwrap_or_default(),
                 enabled: true,
                 status: "active".to_string(),
-                item_count: seen_paths.len(),
+                item_count: seen_paths.len() as isize,
                 updated_at: String::new(),
             }],
             sessions: Vec::new(),
@@ -2761,7 +2769,7 @@ impl Store {
                 config: rs.config.clone(),
                 enabled: true,
                 status: "active".to_string(),
-                item_count: sec_count,
+                item_count: sec_count as isize,
                 updated_at: String::new(),
             }],
             sessions: Vec::new(),

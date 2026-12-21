@@ -22,7 +22,7 @@ use crate::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRoot {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub agent: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roots: Vec<String>,
@@ -577,8 +577,8 @@ fn sync_once(
         if root_dir.is_empty() {
             return;
         }
-        if let Ok(abs) = fs::canonicalize(&root_dir).or_else(|_| std::env::current_dir().map(|d| d.join(&root_dir))) {
-            root_dir = abs.to_string_lossy().into_owned();
+        if let Some(abs) = fileidentity::abs_lexical(&root_dir) {
+            root_dir = abs;
         }
         if md_seen.contains(&root_dir) {
             return;

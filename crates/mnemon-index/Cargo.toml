@@ -19,3 +19,4 @@ parking_lot = "0.12"
 
 [dev-dependencies]
 zstd = "0.13"
+rusqlite = { version = "0.32", features = ["bundled", "functions", "backup", "blob"] }

@@ -8,8 +8,8 @@ use crate::sync::{
     export_sessions, project_export, read_session_log, walk_source_root, CandidateFile, SourceRoot,
 };
 use crate::{
-    compute_sqlite_watermark, deserialize_null_default, is_zero_i64, is_zero_usize, slash_path,
-    CancelToken, IndexError,
+    compute_sqlite_watermark, deserialize_null_default, is_zero_i64, is_zero_isize, is_zero_usize,
+    slash_path, CancelToken, IndexError,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,15 +26,31 @@ pub struct ExportRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportCheckpoint {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_i64"
+    )]
     pub inode: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_i64"
+    )]
     pub offset: i64,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub lines: usize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_isize"
+    )]
+    pub lines: isize,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub anchor: String,
     #[serde(
         default,
@@ -129,9 +145,15 @@ impl ExportGroup {
         let file = &self.files[0];
         if self.tail {
             next.inode = file.inode;
-            let delta = read_session_log(file, prev.inode, prev.offset, prev.lines, &prev.anchor)?;
+            let delta = read_session_log(
+                file,
+                prev.inode,
+                prev.offset,
+                prev.lines.max(0) as usize,
+                &prev.anchor,
+            )?;
             next.offset = delta.new_offset;
-            next.lines = delta.line_count;
+            next.lines = delta.line_count as isize;
             next.anchor = delta.tail_anchor_digest;
             let sessions = project_export(delta.result)?;
             return Ok((sessions, delta.fell_back_full));

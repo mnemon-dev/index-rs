@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use indexdb::sync::{abs_clean_path, should_skip_walk_subdir};
 use indexdb::{
-    default_db_path, export_changes, export_sessions, rebuild_store, sync_store, AgentStats,
-    CancelToken, ColdArchiveOptions, ExportRequest, Guard, IndexError, IngestBatch, QueryRequest,
-    QueryResult, ResolveRequest, RouteStore, Scope, SearchRequest, SourceRoot, Store, SyncEvent,
-    SyncOptions, WorkspaceFilter, SCHEMA_VERSION,
+    default_db_path, deserialize_null_default, export_changes, export_sessions, rebuild_store,
+    sync_store, AgentStats, CancelToken, ColdArchiveOptions, ExportRequest, Guard, IndexError,
+    IngestBatch, QueryRequest, QueryResult, ResolveRequest, RouteStore, Scope, SearchRequest,
+    SourceRoot, Store, SyncEvent, SyncOptions, WorkspaceFilter, SCHEMA_VERSION,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -486,7 +486,12 @@ fn run_query(
 
     let db_path = resolve_db_path(&fs.get_str("db"))?;
     let horizon_db = fs.get_str("horizon-db");
-    let max_rows = fs.get_int("max-rows").max(0) as usize;
+    let max_rows_raw = fs.get_int("max-rows");
+    let max_rows = if max_rows_raw > 0 {
+        max_rows_raw as usize
+    } else {
+        0
+    };
     let timeout_ms = fs.get_int("timeout-ms");
     let serve_stdio = fs.get_bool("serve-stdio");
     let concurrent = fs.get_bool("concurrent");
@@ -548,7 +553,7 @@ fn run_search(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
         scope: extract_scope(&fs),
         session_uid: fs.get_str("session"),
         min_seq: fs.get_int64("min-seq"),
-        limit: fs.get_int("limit").max(0) as usize,
+        limit: fs.get_int("limit") as isize,
         mode: fs.get_str("mode"),
         timeout: Duration::from_millis(timeout_ms.max(0) as u64),
     });
@@ -560,15 +565,23 @@ fn run_search(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct StdioSearchSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     query: String,
-    #[serde(rename = "sessionUid", default)]
+    #[serde(
+        rename = "sessionUid",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     session_uid: String,
-    #[serde(rename = "minSeq", default)]
+    #[serde(
+        rename = "minSeq",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     min_seq: i64,
-    #[serde(default)]
-    limit: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    limit: isize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     mode: String,
 }
 
@@ -576,27 +589,43 @@ struct StdioSearchSpec {
 struct StdioQueryRequest {
     #[serde(default)]
     workspaces: Option<WorkspaceFilter>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     op: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     sql: String,
     #[serde(default)]
     search: Option<StdioSearchSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cwd: String,
     #[serde(default)]
     sessions: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     scope: String,
-    #[serde(rename = "includeAutomated", default)]
+    #[serde(
+        rename = "includeAutomated",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     include_automated: bool,
-    #[serde(rename = "horizonDb", default)]
+    #[serde(
+        rename = "horizonDb",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     horizon_db: String,
-    #[serde(rename = "maxRows", default)]
-    max_rows: usize,
-    #[serde(rename = "timeoutMs", default)]
+    #[serde(
+        rename = "maxRows",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    max_rows: isize,
+    #[serde(
+        rename = "timeoutMs",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     timeout_ms: i32,
     #[serde(rename = "lazyProjection", default)]
     lazy_projection: Option<bool>,
@@ -710,8 +739,12 @@ fn run_query_serve_stdio(
                 error: "sql is required".to_string(),
             };
         }
-        let max_rows = if r.max_rows > 0 {
-            r.max_rows
+        let max_rows = if r.max_rows != 0 {
+            if r.max_rows > 0 {
+                r.max_rows as usize
+            } else {
+                0
+            }
         } else {
             default_max_rows
         };
@@ -769,161 +802,70 @@ fn run_query_serve_stdio(
             }
         }
     } else {
-        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut in_flight: Vec<thread::JoinHandle<()>> = Vec::new();
-        for line_res in reader.lines() {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let line = line_res.map_err(|e| e.to_string())?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let req = match serde_json::from_str::<StdioQueryRequest>(trimmed) {
-                Ok(r) => r,
-                Err(e) => {
-                    let resp = StdioQueryResponse {
-                        id: String::new(),
-                        result: None,
-                        error: format!("invalid request json: {e}"),
-                    };
-                    let mut ob = out_buf.lock();
-                    write_json(&mut *ob, &resp);
-                    continue;
-                }
-            };
-            if in_flight.len() >= 4 {
-                let first = in_flight.remove(0);
-                let _ = first.join();
-                let mut ob = out_buf.lock();
-                if !ob.is_empty() {
-                    let _ = stdout.write_all(&ob);
-                    let _ = stdout.flush();
-                    ob.clear();
-                }
-            }
-            let g_clone = Arc::clone(&guard);
-            let ob_clone = Arc::clone(&out_buf);
-            let hz_clone = default_hz.clone();
-            in_flight.push(thread::spawn(move || {
-                let all = req.workspaces.is_none() && req.scope.eq_ignore_ascii_case("all");
-                let scope = Scope {
-                    workspaces: req.workspaces,
-                    cwd: req.cwd,
-                    session_uids: req.sessions.unwrap_or_default(),
-                    all,
-                    include_automated: req.include_automated,
-                };
-                let eff_timeout_ms = if req.timeout_ms != 0 {
-                    req.timeout_ms
-                } else {
-                    default_timeout_ms
-                };
-                let timeout = Duration::from_millis(eff_timeout_ms.max(0) as u64);
-                let resp = if req.op.trim().eq_ignore_ascii_case("watermark") {
-                    match g_clone.watermark(&scope, timeout) {
-                        Ok(wm) => StdioQueryResponse {
-                            id: req.id,
-                            result: Some(QueryResult {
-                                schema_version: SCHEMA_VERSION,
-                                columns: None,
-                                rows: None,
-                                row_count: 0,
-                                truncated: false,
-                                watermark: wm,
-                                cache_hit: false,
-                                duration_ms: 0.0,
-                            }),
-                            error: String::new(),
-                        },
-                        Err(e) => StdioQueryResponse {
-                            id: req.id,
-                            result: None,
-                            error: e.to_string(),
-                        },
-                    }
-                } else if req.op.trim().eq_ignore_ascii_case("search") || req.search.is_some() {
-                    match req.search {
-                        Some(spec) if !spec.query.trim().is_empty() => {
-                            match g_clone.search(SearchRequest {
-                                query: spec.query,
-                                scope,
-                                session_uid: spec.session_uid,
-                                min_seq: spec.min_seq,
-                                limit: spec.limit,
-                                mode: spec.mode,
-                                timeout,
-                            }) {
-                                Ok(res) => StdioQueryResponse {
-                                    id: req.id,
-                                    result: Some(res),
-                                    error: String::new(),
-                                },
-                                Err(e) => StdioQueryResponse {
-                                    id: req.id,
-                                    result: None,
-                                    error: e.to_string(),
-                                },
-                            }
+        let (tx, rx) = std::sync::mpsc::channel::<StdioQueryResponse>();
+        let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let guard_ref = &guard;
+        let handle_ref = &handle_one;
+        let reader_res = thread::scope(|s| -> Result<(), String> {
+            let reader_handle = s.spawn(move || -> Result<(), String> {
+                thread::scope(|ws| -> Result<(), String> {
+                    for line_res in reader.lines() {
+                        if cancel.is_cancelled() {
+                            break;
                         }
-                        _ => StdioQueryResponse {
-                            id: req.id,
-                            result: None,
-                            error: "search.query is required".to_string(),
-                        },
+                        let line = line_res.map_err(|e| e.to_string())?;
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let req = match serde_json::from_str::<StdioQueryRequest>(trimmed) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(StdioQueryResponse {
+                                    id: String::new(),
+                                    result: None,
+                                    error: format!("invalid request json: {e}"),
+                                });
+                                continue;
+                            }
+                        };
+                        {
+                            let (lock, cvar) = &*sem;
+                            let mut active = lock.lock();
+                            while *active >= 4 {
+                                cvar.wait(&mut active);
+                            }
+                            *active += 1;
+                        }
+                        let tx_worker = tx.clone();
+                        let sem_worker = Arc::clone(&sem);
+                        ws.spawn(move || {
+                            struct SemGuard(Arc<(Mutex<usize>, Condvar)>);
+                            impl Drop for SemGuard {
+                                fn drop(&mut self) {
+                                    let (lock, cvar) = &*self.0;
+                                    let mut active = lock.lock();
+                                    *active = active.saturating_sub(1);
+                                    cvar.notify_one();
+                                }
+                            }
+                            let _permit = SemGuard(sem_worker);
+                            let resp = handle_ref(guard_ref, req);
+                            let _ = tx_worker.send(resp);
+                        });
                     }
-                } else if req.sql.trim().is_empty() {
-                    StdioQueryResponse {
-                        id: req.id,
-                        result: None,
-                        error: "sql is required".to_string(),
-                    }
-                } else {
-                    let max_rows = if req.max_rows > 0 {
-                        req.max_rows
-                    } else {
-                        default_max_rows
-                    };
-                    let hz = if !req.horizon_db.trim().is_empty() {
-                        req.horizon_db.trim().to_string()
-                    } else {
-                        hz_clone
-                    };
-                    let lazy = req.lazy_projection.unwrap_or(true);
-                    match g_clone.query(QueryRequest {
-                        sql: req.sql,
-                        scope,
-                        max_rows,
-                        timeout,
-                        horizon_db: hz,
-                        lazy_projection: lazy,
-                    }) {
-                        Ok(res) => StdioQueryResponse {
-                            id: req.id,
-                            result: Some(res),
-                            error: String::new(),
-                        },
-                        Err(e) => StdioQueryResponse {
-                            id: req.id,
-                            result: None,
-                            error: e.to_string(),
-                        },
-                    }
-                };
-                let mut ob = ob_clone.lock();
-                write_json(&mut *ob, &resp);
-            }));
-        }
-        for h in in_flight {
-            let _ = h.join();
-        }
-        let mut ob = out_buf.lock();
-        if !ob.is_empty() {
-            let _ = stdout.write_all(&ob);
-            let _ = stdout.flush();
-            ob.clear();
-        }
+                    Ok(())
+                })
+            });
+            while let Ok(resp) = rx.recv() {
+                write_json(stdout, &resp);
+            }
+            reader_handle
+                .join()
+                .unwrap_or_else(|_| Err("serve-stdio reader thread panicked".to_string()))
+        });
+        let _ = guard.close();
+        return reader_res;
     }
 
     let _ = guard.close();
@@ -943,8 +885,8 @@ fn run_resolve(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let store = Store::open_read_only(&fs.get_str("db")).map_err(err_str)?;
     let res = store.resolve(&ResolveRequest {
         message_uid: fs.get_str("uid"),
-        start_byte: fs.get_int("start").max(0) as usize,
-        end_byte: fs.get_int("end").max(0) as usize,
+        start_byte: fs.get_int("start") as isize,
+        end_byte: fs.get_int("end") as isize,
         expected_sha256: fs.get_str("sha256"),
         context_lines: fs.get_int("context"),
     });
