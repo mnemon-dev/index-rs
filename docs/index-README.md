@@ -80,4 +80,4 @@ The Rust crates `sessioninput` and `indexdb` (1:1 ports of `github.com/mnemon-de
 
 ## License
 
-Apache-2.0 (`LICENSE`). Bundled third-party notices are in `LICENSE.v8` and `LICENSE.memory-agent`.
+GPL-3.0 (`LICENSE`).

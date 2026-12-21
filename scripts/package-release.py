@@ -205,11 +205,10 @@ def collect_entries(
 
     add(exe_name, binary_bytes, 0o755)
 
-    for license_name in ("LICENSE", "LICENSE.memory-agent", "LICENSE.v8"):
-        path = repo_root / license_name
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing required license file: {path}")
-        add(license_name, path.read_bytes(), 0o644)
+    license_path = repo_root / "LICENSE"
+    if not license_path.is_file():
+        raise FileNotFoundError(f"Missing required license file: {license_path}")
+    add("LICENSE", license_path.read_bytes(), 0o644)
 
     readme_src = repo_root / "docs" / "index-README.md"
     if not readme_src.is_file():
