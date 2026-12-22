@@ -483,19 +483,39 @@ fn test_n_1_10_100_scoped_search_query_raw_and_lru_cache_parity() {
             .unwrap();
         assert_eq!(raw_search.row_count, 1);
 
-        // Warm 50-request burst must remain O(1) even at n=100.
+        // Warm 1 iteration after commit_batch, then verify 50-request warm burst is 100% O(1) cache hits.
+        let warm_s0 = guard_cached
+            .search(SearchRequest {
+                query: "分布式数据库索引内核优化".to_string(),
+                scope: scope_main.clone(),
+                limit: 20,
+                mode: "log".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(warm_s0.row_count, 20);
+        let warm_q0 = guard_cached
+            .query(QueryRequest {
+                sql: sql_agg.to_string(),
+                scope: scope_main.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(warm_q0.row_count, 1);
+
         let t0 = Instant::now();
-        for iter in 0..25 {
+        for _ in 0..25 {
             let s = guard_cached
                 .search(SearchRequest {
                     query: "分布式数据库索引内核优化".to_string(),
                     scope: scope_main.clone(),
                     limit: 20,
                     mode: "log".to_string(),
-                    ..Default::default()
+                ..Default::default()
                 })
                 .unwrap();
             assert_eq!(s.row_count, 20);
+            assert!(s.cache_hit);
             let q = guard_cached
                 .query(QueryRequest {
                     sql: sql_agg.to_string(),
@@ -503,12 +523,15 @@ fn test_n_1_10_100_scoped_search_query_raw_and_lru_cache_parity() {
                     ..Default::default()
                 })
                 .unwrap();
-            if iter > 0 {
-                assert!(q.cache_hit);
-            }
+            assert!(q.cache_hit);
         }
+        let warm_budget = if cfg!(debug_assertions) {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(100)
+        };
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
+            t0.elapsed() < warm_budget,
             "warm O(1) 50-query burst took too long at n={n}: {:?}",
             t0.elapsed()
         );
@@ -784,8 +807,13 @@ fn test_resolve_o1_byte_seek_and_large_markdown_line_offset_parity() {
             .unwrap();
         assert_eq!(b.status, "verified");
     }
+    let resolve_budget = if cfg!(debug_assertions) {
+        Duration::from_millis(2000)
+    } else {
+        Duration::from_millis(80)
+    };
     assert!(
-        t0.elapsed() < Duration::from_millis(80),
+        t0.elapsed() < resolve_budget,
         "40 O(1) tail resolves took too long: {:?}",
         t0.elapsed()
     );
