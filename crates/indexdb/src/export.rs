@@ -123,12 +123,10 @@ fn export_groups(cancel: &CancelToken, src: &SourceRoot, f: &Format) -> Vec<Expo
 
 impl ExportGroup {
     fn version(&self) -> String {
-        let mut b = String::new();
+        use std::fmt::Write as _;
+        let mut b = String::with_capacity(self.files.len() * 96);
         for cf in &self.files {
-            b.push_str(&format!(
-                "{}\0{}:{}:{}",
-                cf.path, cf.inode, cf.size, cf.mtime_ns
-            ));
+            let _ = write!(b, "{}\0{}:{}:{}", cf.path, cf.inode, cf.size, cf.mtime_ns);
             if cf.format_kind == "sqlite" {
                 b.push_str(&compute_sqlite_watermark(&cf.path, cf.size, cf.mtime_ns));
             }
@@ -203,6 +201,8 @@ pub fn export_changes(
     req: &ExportRequest,
 ) -> Result<SessionChanges, IndexError> {
     let mut out = SessionChanges::default();
+    let mut pending_groups: Vec<(ExportGroup, ExportCheckpoint, ExportCheckpoint)> = Vec::new();
+
     for src in &req.sources {
         let Some(f) = sessioninput::format_by_id(&src.agent) else {
             out.failed += 1;
@@ -212,13 +212,20 @@ pub fn export_changes(
             cancel.check()?;
             g.files.sort_by(|a, b| a.path.cmp(&b.path));
             let prev = req.checkpoints.get(&g.key).cloned().unwrap_or_default();
-            let mut next = ExportCheckpoint {
+            let next = ExportCheckpoint {
                 version: g.version(),
                 ..Default::default()
             };
             if next.version == prev.version {
                 continue;
             }
+            pending_groups.push((g, prev, next));
+        }
+    }
+
+    if pending_groups.len() <= 1 {
+        for (g, prev, mut next) in pending_groups {
+            cancel.check()?;
             let (sessions, full) = match g.read(&prev, &mut next) {
                 Ok(v) => v,
                 Err(_) => {
@@ -237,7 +244,79 @@ pub fn export_changes(
                 return Ok(out);
             }
         }
+        cancel.check()?;
+        return Ok(out);
     }
+
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+
+    const WINDOW_SIZE: usize = 32;
+    for chunk in pending_groups.chunks_mut(WINDOW_SIZE) {
+        cancel.check()?;
+        let n_chunk = chunk.len();
+        let workers = max_workers.min(n_chunk);
+        let mut results: Vec<Option<Result<(Vec<SessionInput>, bool, ExportCheckpoint), IndexError>>> =
+            (0..n_chunk).map(|_| None).collect();
+
+        if workers <= 1 {
+            for (i, (g, prev, next)) in chunk.iter_mut().enumerate() {
+                let mut cp = next.clone();
+                results[i] = Some(g.read(prev, &mut cp).map(|(s, full)| (s, full, cp)));
+            }
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let chunk_ref: &[(ExportGroup, ExportCheckpoint, ExportCheckpoint)] = chunk;
+            let out_slots = parking_lot::Mutex::new(&mut results);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let idx_ref = &next_idx;
+                    let slots_ref = &out_slots;
+                    s.spawn(move || loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_chunk {
+                            break;
+                        }
+                        let (g, prev, next_base) = &chunk_ref[i];
+                        let mut cp = next_base.clone();
+                        let res = g.read(prev, &mut cp).map(|(sess, full)| (sess, full, cp));
+                        slots_ref.lock()[i] = Some(res);
+                    });
+                }
+            });
+        }
+
+        for (i, (g, _, _)) in chunk.iter().enumerate() {
+            cancel.check()?;
+            let Some(res) = results[i].take() else {
+                cancel.check()?;
+                continue;
+            };
+            let (sessions, full, next) = match res {
+                Ok(v) => v,
+                Err(_) => {
+                    out.failed += 1;
+                    continue;
+                }
+            };
+            out.checkpoints.insert(g.key.clone(), next);
+            if full {
+                out.snapshots.extend(sessions);
+            } else {
+                out.appends.extend(sessions);
+            }
+            if out.snapshots.len() + out.appends.len() >= 50 {
+                cancel.check()?;
+                return Ok(out);
+            }
+        }
+    }
+
     cancel.check()?;
     Ok(out)
 }

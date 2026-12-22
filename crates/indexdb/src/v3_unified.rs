@@ -684,7 +684,7 @@ pub(crate) fn upsert_route_store_tx(
         serde_json::to_string(&rs.config).unwrap_or_else(|_| "{}".to_string())
     };
     let enabled_int: i32 = if rs.enabled { 1 } else { 0 };
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO idx_route_stores (store_id,kind,name,device_id,uri,workspace_key,access_mode,trust_level,config_json,enabled,status,item_count,updated_at)
 		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
 		ON CONFLICT(store_id) DO UPDATE SET
@@ -700,22 +700,22 @@ pub(crate) fn upsert_route_store_tx(
 			status=excluded.status,
 			item_count=CASE WHEN excluded.item_count>0 THEN excluded.item_count ELSE idx_route_stores.item_count END,
 			updated_at=excluded.updated_at",
-        params![
-            rs.store_id,
-            rs.kind,
-            rs.name,
-            rs.device_id,
-            rs.uri,
-            rs.workspace_key,
-            rs.access_mode,
-            rs.trust_level,
-            cfg_json,
-            enabled_int,
-            rs.status,
-            rs.item_count as i64,
-            now
-        ],
-    )?;
+    )?
+    .execute(params![
+        rs.store_id,
+        rs.kind,
+        rs.name,
+        rs.device_id,
+        rs.uri,
+        rs.workspace_key,
+        rs.access_mode,
+        rs.trust_level,
+        cfg_json,
+        enabled_int,
+        rs.status,
+        rs.item_count as i64,
+        now
+    ])?;
     Ok(())
 }
 
@@ -1268,6 +1268,8 @@ impl Store {
             let mut cwd_set: HashSet<String> = HashSet::new();
             let mut touched_stores: HashSet<String> = HashSet::new();
 
+            let mut known_existing_stores: HashSet<String> = HashSet::new();
+
             for raw_rs in &batch.stores {
                 let mut rs = raw_rs.clone();
                 if rs.device_id.is_empty() {
@@ -1275,16 +1277,17 @@ impl Store {
                 }
                 let norm = normalize_route_store(rs)?;
                 upsert_route_store_tx(tx, &norm, &now)?;
+                known_existing_stores.insert(norm.store_id.clone());
                 touched_stores.insert(norm.store_id);
                 res.stores_upserted += 1;
             }
 
-            let ensure_store_tx = |tx: &Transaction<'_>,
-                                   touched_stores: &mut HashSet<String>,
-                                   store_id: &str,
-                                   kind: &str,
-                                   dev_id: &str,
-                                   ws_key: &str|
+            let mut ensure_store_tx = |tx: &Transaction<'_>,
+                                       touched_stores: &mut HashSet<String>,
+                                       store_id: &str,
+                                       kind: &str,
+                                       dev_id: &str,
+                                       ws_key: &str|
              -> Result<(), IndexError> {
                 let store_id = if store_id.trim().is_empty() {
                     default_store.as_str()
@@ -1292,14 +1295,15 @@ impl Store {
                     store_id.trim()
                 };
                 touched_stores.insert(store_id.to_string());
+                if known_existing_stores.contains(store_id) {
+                    return Ok(());
+                }
                 let exists: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM idx_route_stores WHERE store_id=?1",
-                        params![store_id],
-                        |r| r.get(0),
-                    )
+                    .prepare_cached("SELECT COUNT(*) FROM idx_route_stores WHERE store_id=?1")
+                    .and_then(|mut st| st.query_row(params![store_id], |r| r.get(0)))
                     .unwrap_or(0);
                 if exists > 0 {
+                    known_existing_stores.insert(store_id.to_string());
                     return Ok(());
                 }
                 let norm = normalize_route_store(RouteStore {
@@ -1316,7 +1320,9 @@ impl Store {
                     status: "active".to_string(),
                     ..Default::default()
                 })?;
-                upsert_route_store_tx(tx, &norm, &now)
+                upsert_route_store_tx(tx, &norm, &now)?;
+                known_existing_stores.insert(store_id.to_string());
+                Ok(())
             };
 
             for raw_sess in &batch.sessions {
@@ -1388,11 +1394,14 @@ impl Store {
                 res.messages_removed += c_stats.messages_removed;
 
                 let (t_min, t_max, title): (String, String, String) = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT started_at,ended_at,title FROM idx_sessions WHERE session_uid=?1",
-                        params![sess.session_uid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
+                    .and_then(|mut st| {
+                        st.query_row(params![sess.session_uid], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                    })
                     .unwrap_or_default();
                 let cat_id = format!("cat:sess:{}", sess.session_uid);
                 let mut loc_map = BTreeMap::new();
@@ -1405,14 +1414,15 @@ impl Store {
                 } else {
                     sess.session_uid.as_str()
                 };
-                let _ = tx.execute(
+                if let Ok(mut cat_stmt) = tx.prepare_cached(
                     "INSERT INTO idx_route_catalog (catalog_id,store_id,item_id,kind,device_id,workspace_key,title,tags_text,time_min,time_max,trust_level,locator_json,updated_at)
 					VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
 					ON CONFLICT(catalog_id) DO UPDATE SET
 						store_id=excluded.store_id,device_id=excluded.device_id,workspace_key=excluded.workspace_key,
 						title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE idx_route_catalog.title END,
 						time_min=excluded.time_min,time_max=excluded.time_max,locator_json=excluded.locator_json,updated_at=excluded.updated_at",
-                    params![
+                ) {
+                    let _ = cat_stmt.execute(params![
                         cat_id,
                         st_id,
                         sess.session_uid,
@@ -1426,8 +1436,8 @@ impl Store {
                         "ground_truth",
                         loc_json,
                         now
-                    ],
-                );
+                    ]);
+                }
             }
 
             for raw_doc in &batch.documents {
@@ -1460,11 +1470,10 @@ impl Store {
                 let mut doc_id = raw_doc.doc_id.trim().to_string();
                 if doc_id.is_empty() {
                     if let Some(existing_id) = tx
-                        .query_row(
+                        .prepare_cached(
                             "SELECT doc_id FROM idx_docs WHERE device_id=?1 AND store_id=?2 AND path=?3",
-                            params![dev_id, st_id, doc_path],
-                            |r| r.get::<_, String>(0),
-                        )
+                        )?
+                        .query_row(params![dev_id, st_id, doc_path], |r| r.get::<_, String>(0))
                         .optional()?
                     {
                         if !existing_id.is_empty() {
@@ -1483,12 +1492,14 @@ impl Store {
                 ensure_store_tx(tx, &mut touched_stores, &st_id, st_kind, &dev_id, &ws_key)?;
 
                 if raw_doc.deleted {
-                    let n =
-                        tx.execute("DELETE FROM idx_docs WHERE doc_id=?1", params![doc_id])?;
-                    let _ = tx.execute(
+                    let n = tx
+                        .prepare_cached("DELETE FROM idx_docs WHERE doc_id=?1")?
+                        .execute(params![doc_id])?;
+                    if let Ok(mut del_cat) = tx.prepare_cached(
                         "DELETE FROM idx_route_catalog WHERE catalog_id=?1",
-                        params![format!("cat:doc:{doc_id}")],
-                    );
+                    ) {
+                        let _ = del_cat.execute(params![format!("cat:doc:{doc_id}")]);
+                    }
                     if n > 0 {
                         global_seq += 1;
                         res.docs_deleted += 1;
@@ -1502,18 +1513,17 @@ impl Store {
                 let moved_from = raw_doc.moved_from_path.trim();
                 if !moved_from.is_empty() && moved_from != doc_path {
                     if let Some((old_doc_id, old_title, old_tags, old_secs)) = tx
-                        .query_row(
+                        .prepare_cached(
                             "SELECT doc_id,title,tags_text,section_count FROM idx_docs WHERE device_id=?1 AND store_id=?2 AND path=?3 AND status='active'",
-                            params![dev_id, st_id, moved_from],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                ))
-                            },
-                        )
+                        )?
+                        .query_row(params![dev_id, st_id, moved_from], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
+                        })
                         .optional()?
                     {
                         if !old_doc_id.is_empty() {
@@ -1540,22 +1550,22 @@ impl Store {
                                 old_tags
                             };
                             global_seq += 1;
-                            tx.execute(
+                            tx.prepare_cached(
                                 "UPDATE idx_docs SET path=?1,uri=?2,mime=?3,title=?4,tags_text=?5,workspace_key=?6,mtime_ns=?7,size_bytes=?8,index_seq=?9,status='active',updated_at=?10 WHERE doc_id=?11",
-                                params![
-                                    doc_path,
-                                    doc_uri,
-                                    doc_mime,
-                                    new_title,
-                                    new_tags,
-                                    ws_key,
-                                    raw_doc.mtime_ns,
-                                    raw_doc.size_bytes,
-                                    global_seq,
-                                    now,
-                                    old_doc_id
-                                ],
-                            )
+                            )?
+                            .execute(params![
+                                doc_path,
+                                doc_uri,
+                                doc_mime,
+                                new_title,
+                                new_tags,
+                                ws_key,
+                                raw_doc.mtime_ns,
+                                raw_doc.size_bytes,
+                                global_seq,
+                                now,
+                                old_doc_id
+                            ])
                             .map_err(|e| {
                                 IndexError::msg(format!(
                                     "move idx_docs {moved_from} -> {doc_path}: {e}"
@@ -1569,13 +1579,14 @@ impl Store {
                             loc_map.insert("sections".to_string(), json!(old_secs));
                             loc_map.insert("uri".to_string(), json!(doc_uri));
                             let loc_json = encode_locator_json(&loc_map);
-                            let _ = tx.execute(
+                            if let Ok(mut cat_stmt) = tx.prepare_cached(
                                 "INSERT INTO idx_route_catalog (catalog_id,store_id,item_id,kind,device_id,workspace_key,title,tags_text,time_min,time_max,trust_level,locator_json,updated_at)
 						VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
 						ON CONFLICT(catalog_id) DO UPDATE SET
 							title=excluded.title,tags_text=excluded.tags_text,workspace_key=excluded.workspace_key,
 							time_max=excluded.time_max,locator_json=excluded.locator_json,updated_at=excluded.updated_at",
-                                params![
+                            ) {
+                                let _ = cat_stmt.execute(params![
                                     cat_id,
                                     st_id,
                                     old_doc_id,
@@ -1589,8 +1600,8 @@ impl Store {
                                     "ground_truth",
                                     loc_json,
                                     now
-                                ],
-                            );
+                                ]);
+                            }
                             res.docs_moved += 1;
                             if !ws_key.is_empty() {
                                 cwd_set.insert(ws_key);
@@ -1653,7 +1664,7 @@ impl Store {
 
                 global_seq += 1;
                 let doc_seq = global_seq;
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO idx_docs (doc_id,device_id,store_id,path,uri,mime,provider,title,frontmatter_json,tags_text,workspace_key,content_sha256,mtime_ns,size_bytes,section_count,index_seq,status,updated_at)
 				VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'active',?17)
 				ON CONFLICT(doc_id) DO UPDATE SET
@@ -1662,91 +1673,92 @@ impl Store {
 					workspace_key=excluded.workspace_key,content_sha256=excluded.content_sha256,
 					mtime_ns=excluded.mtime_ns,size_bytes=excluded.size_bytes,section_count=excluded.section_count,
 					index_seq=excluded.index_seq,status='active',updated_at=excluded.updated_at",
-                    params![
-                        doc_id,
-                        dev_id,
-                        st_id,
-                        doc_path,
-                        doc_uri,
-                        doc_mime,
-                        doc_provider,
-                        title,
-                        fm_json,
-                        tags,
-                        ws_key,
-                        doc_sha,
-                        raw_doc.mtime_ns,
-                        raw_doc.size_bytes,
-                        sections.len() as i64,
-                        doc_seq,
-                        now
-                    ],
-                )
+                )?
+                .execute(params![
+                    doc_id,
+                    dev_id,
+                    st_id,
+                    doc_path,
+                    doc_uri,
+                    doc_mime,
+                    doc_provider,
+                    title,
+                    fm_json,
+                    tags,
+                    ws_key,
+                    doc_sha,
+                    raw_doc.mtime_ns,
+                    raw_doc.size_bytes,
+                    sections.len() as i64,
+                    doc_seq,
+                    now
+                ])
                 .map_err(|e| IndexError::msg(format!("upsert idx_docs {doc_path}: {e}")))?;
 
-                tx.execute(
-                    "DELETE FROM idx_doc_sections WHERE doc_id=?1",
-                    params![doc_id],
-                )
-                .map_err(|e| IndexError::msg(format!("clear idx_doc_sections {doc_id}: {e}")))?;
+                tx.prepare_cached("DELETE FROM idx_doc_sections WHERE doc_id=?1")?
+                    .execute(params![doc_id])
+                    .map_err(|e| IndexError::msg(format!("clear idx_doc_sections {doc_id}: {e}")))?;
 
-                for (i, sec) in sections.iter().enumerate() {
-                    let ord = if sec.ordinal <= 0 {
-                        (i + 1) as isize
-                    } else {
-                        sec.ordinal
-                    };
-                    let sec_uid = if !sec.section_uid.trim().is_empty() {
-                        sec.section_uid.trim().to_string()
-                    } else {
-                        make_section_uid(&doc_id, ord, &sec.heading_path)
-                    };
-                    let sec_sha = if !sec.content_sha256.trim().is_empty() {
-                        sec.content_sha256.trim().to_string()
-                    } else {
-                        content_sha256(&sec.content_text)
-                    };
-                    let s_line = sec.start_line.max(1);
-                    let e_line = sec.end_line.max(s_line);
-                    let mut sec_anchor = sec.anchor.trim().to_string();
-                    if sec_anchor.is_empty()
-                        && (doc_mime == "text/markdown" || doc_mime == "text/plain")
-                    {
-                        if e_line > s_line {
-                            sec_anchor = format!("line={s_line}-{e_line}");
-                        } else {
-                            sec_anchor = format!("line={s_line}");
-                        }
-                    }
-                    let sec_meta = if sec.meta_json.trim().is_empty() {
-                        "{}"
-                    } else {
-                        sec.meta_json.trim()
-                    };
-                    global_seq += 1;
-                    sm += 1;
-                    tx.execute(
+                {
+                    let mut sec_stmt = tx.prepare_cached(
                         "INSERT INTO idx_doc_sections (section_uid,doc_id,ordinal,heading_path,heading_level,start_line,end_line,anchor,meta_json,content_text,content_sha256,index_seq)
 					VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                        params![
-                            sec_uid,
-                            doc_id,
-                            ord as i64,
-                            sec.heading_path,
-                            sec.heading_level as i64,
-                            s_line,
-                            e_line,
-                            sec_anchor,
-                            sec_meta,
-                            sec.content_text,
-                            sec_sha,
-                            global_seq
-                        ],
-                    )
-                    .map_err(|e| {
-                        IndexError::msg(format!("insert idx_doc_sections {sec_uid}: {e}"))
-                    })?;
-                    res.sections_written += 1;
+                    )?;
+                    for (i, sec) in sections.iter().enumerate() {
+                        let ord = if sec.ordinal <= 0 {
+                            (i + 1) as isize
+                        } else {
+                            sec.ordinal
+                        };
+                        let sec_uid = if !sec.section_uid.trim().is_empty() {
+                            sec.section_uid.trim().to_string()
+                        } else {
+                            make_section_uid(&doc_id, ord, &sec.heading_path)
+                        };
+                        let sec_sha = if !sec.content_sha256.trim().is_empty() {
+                            sec.content_sha256.trim().to_string()
+                        } else {
+                            content_sha256(&sec.content_text)
+                        };
+                        let s_line = sec.start_line.max(1);
+                        let e_line = sec.end_line.max(s_line);
+                        let mut sec_anchor = sec.anchor.trim().to_string();
+                        if sec_anchor.is_empty()
+                            && (doc_mime == "text/markdown" || doc_mime == "text/plain")
+                        {
+                            if e_line > s_line {
+                                sec_anchor = format!("line={s_line}-{e_line}");
+                            } else {
+                                sec_anchor = format!("line={s_line}");
+                            }
+                        }
+                        let sec_meta = if sec.meta_json.trim().is_empty() {
+                            "{}"
+                        } else {
+                            sec.meta_json.trim()
+                        };
+                        global_seq += 1;
+                        sm += 1;
+                        sec_stmt
+                            .execute(params![
+                                sec_uid,
+                                doc_id,
+                                ord as i64,
+                                sec.heading_path,
+                                sec.heading_level as i64,
+                                s_line,
+                                e_line,
+                                sec_anchor,
+                                sec_meta,
+                                sec.content_text,
+                                sec_sha,
+                                global_seq
+                            ])
+                            .map_err(|e| {
+                                IndexError::msg(format!("insert idx_doc_sections {sec_uid}: {e}"))
+                            })?;
+                        res.sections_written += 1;
+                    }
                 }
                 res.docs_written += 1;
                 if !ws_key.is_empty() {
@@ -1761,13 +1773,14 @@ impl Store {
                 loc_map.insert("sections".to_string(), json!(sections.len()));
                 loc_map.insert("uri".to_string(), json!(doc_uri));
                 let loc_json = encode_locator_json(&loc_map);
-                let _ = tx.execute(
+                if let Ok(mut cat_stmt) = tx.prepare_cached(
                     "INSERT INTO idx_route_catalog (catalog_id,store_id,item_id,kind,device_id,workspace_key,title,tags_text,time_min,time_max,trust_level,locator_json,updated_at)
 				VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
 				ON CONFLICT(catalog_id) DO UPDATE SET
 					title=excluded.title,tags_text=excluded.tags_text,workspace_key=excluded.workspace_key,
 					time_max=excluded.time_max,locator_json=excluded.locator_json,updated_at=excluded.updated_at",
-                    params![
+                ) {
+                    let _ = cat_stmt.execute(params![
                         cat_id,
                         st_id,
                         doc_id,
@@ -1781,8 +1794,8 @@ impl Store {
                         "ground_truth",
                         loc_json,
                         now
-                    ],
-                );
+                    ]);
+                }
             }
 
             if !touched_stores.is_empty()
@@ -1804,17 +1817,16 @@ impl Store {
                 );
             }
 
-            if global_seq != orig_seq {
-                tx.execute(
-                    "UPDATE idx_meta SET value=?1,updated_at=?2 WHERE key='global_index_seq'",
-                    params![global_seq.to_string(), now],
+            if global_seq != orig_seq || sm != orig_sm {
+                let mut meta_stmt = tx.prepare_cached(
+                    "UPDATE idx_meta SET value=?1,updated_at=?2 WHERE key=?3",
                 )?;
-            }
-            if sm != orig_sm {
-                tx.execute(
-                    "UPDATE idx_meta SET value=?1,updated_at=?2 WHERE key='inserted_since_merge'",
-                    params![sm.to_string(), now],
-                )?;
+                if global_seq != orig_seq {
+                    meta_stmt.execute(params![global_seq.to_string(), now, "global_index_seq"])?;
+                }
+                if sm != orig_sm {
+                    meta_stmt.execute(params![sm.to_string(), now, "inserted_since_merge"])?;
+                }
             }
             since_merge = sm;
             res.max_seq = global_seq;

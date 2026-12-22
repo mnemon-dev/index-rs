@@ -1,40 +1,47 @@
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BranchNode {
-    pub key: String,
-    pub parent: String,
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BranchNode<'a> {
+    pub key: &'a str,
+    pub parent: &'a str,
     pub user: bool,
     pub channel: bool,
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Assignment {
-    pub idx: usize,
+pub(crate) struct OwnerSpec {
     pub owner: String,
     pub parent: String,
 }
 
-pub(crate) fn branches(
+#[derive(Clone, Debug)]
+pub(crate) struct BranchPlan {
+    /// Index 0 is unowned (""); index 1 is `base`; indices 2.. are forks.
+    pub owners: Vec<OwnerSpec>,
+    /// Pairs of `(node_idx, owner_spec_idx)` in topological BFS order.
+    pub assignments: Vec<(usize, u32)>,
+}
+
+pub(crate) fn branches<'a>(
     base: &str,
-    nodes: &[BranchNode],
+    nodes: &[BranchNode<'a>],
     claude: bool,
-) -> anyhow::Result<Option<Vec<Assignment>>> {
-    let mut index: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+) -> anyhow::Result<Option<BranchPlan>> {
+    let mut index: HashMap<&'a str, usize> = HashMap::with_capacity(nodes.len());
     for (i, n) in nodes.iter().enumerate() {
         if n.key.is_empty() {
             return Ok(None);
         }
-        if index.insert(n.key.as_str(), i).is_some() {
+        if index.insert(n.key, i).is_some() {
             return Ok(None);
         }
     }
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    let mut order: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut fork = false;
     for (i, n) in nodes.iter().enumerate() {
-        if let Some(&p) = index.get(n.parent.as_str()) {
+        if let Some(&p) = index.get(n.parent) {
             kids[p].push(i);
             fork = fork || kids[p].len() > 1;
         } else {
@@ -72,20 +79,24 @@ pub(crate) fn branches(
             }
         }
     }
-    let mut owner = vec![String::new(); nodes.len()];
-    owner[order[0]] = base.to_string();
-    let mut parents: HashMap<String, String> = HashMap::new();
-    let mut out = Vec::with_capacity(nodes.len());
+    let mut owners = vec![
+        OwnerSpec {
+            owner: String::new(),
+            parent: String::new(),
+        },
+        OwnerSpec {
+            owner: base.to_string(),
+            parent: String::new(),
+        },
+    ];
+    let mut owner_slot = vec![0u32; nodes.len()];
+    owner_slot[order[0]] = 1;
+    let mut assignments = Vec::with_capacity(nodes.len());
     for &i in &order {
-        let own = owner[i].clone();
-        let par = parents.get(&own).cloned().unwrap_or_default();
-        out.push(Assignment {
-            idx: i,
-            owner: own.clone(),
-            parent: par,
-        });
+        let slot = owner_slot[i];
+        assignments.push((i, slot));
         let children = &kids[i];
-        if own.is_empty() || children.is_empty() {
+        if slot == 0 || children.is_empty() {
             continue;
         }
         let mut main = children.len() - 1;
@@ -116,13 +127,18 @@ pub(crate) fn branches(
         }
         for (j, &c) in children.iter().enumerate() {
             if j == main {
-                owner[c] = own.clone();
+                owner_slot[c] = slot;
             } else if keep_forks {
+                let parent_owner = owners[slot as usize].owner.clone();
                 let fork_owner = format!("{base}-{}", nodes[c].key);
-                parents.insert(fork_owner.clone(), own.clone());
-                owner[c] = fork_owner;
+                let new_slot = owners.len() as u32;
+                owners.push(OwnerSpec {
+                    owner: fork_owner,
+                    parent: parent_owner,
+                });
+                owner_slot[c] = new_slot;
             }
         }
     }
-    Ok(Some(out))
+    Ok(Some(BranchPlan { owners, assignments }))
 }

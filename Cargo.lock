@@ -209,7 +209,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fileidentity"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "filetime"
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "indexdb"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "mnemon-index"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "fileidentity",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "sessioninput"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",

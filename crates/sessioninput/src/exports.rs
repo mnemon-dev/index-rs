@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
@@ -11,7 +12,7 @@ use crate::native_paths::native_line_id;
 use crate::read_engine::{bounded_read, decode_bytes, Scan, MAX_SNAPSHOT_BYTES};
 use crate::session::{
     bool_at, digest, event_time, field, hidden, list, list_opt, role_of, sha256_text, stamp,
-    str_at, string_value, visible,
+    str_cow, string_value_cow, visible_cow,
 };
 
 /// Matches Go's `filepath.IsLocal(filepath.FromSlash(name))` 1:1.
@@ -150,7 +151,7 @@ impl Scan {
             }
             return Ok(());
         }
-        let sid = str_at(
+        let sid = str_cow(
             v,
             &["uuid", "conversation_id", "conversationId", "id"],
         );
@@ -160,7 +161,7 @@ impl Scan {
                 let Some(nodes) = field(v, "mapping").and_then(|x| x.as_object()) else {
                     anyhow::bail!("missing ChatGPT message mapping");
                 };
-                let leaf = str_at(v, &["current_node"]);
+                let leaf = str_cow(v, &["current_node"]);
                 if leaf.is_empty() {
                     anyhow::bail!("ChatGPT export has no selected node");
                 }
@@ -168,7 +169,7 @@ impl Scan {
                 let t = self.tr_mut(t_idx);
                 for other in nodes.values() {
                     let m = field(other, "message").unwrap_or(&Value::Null);
-                    t.retract(&str_at(m, &["id"]), role_of(&str_at(m, &["author.role"])));
+                    t.retract(&str_cow(m, &["id"]), role_of(&str_cow(m, &["author.role"])));
                 }
                 for node in chain {
                     let Some(m) = field(node, "message") else {
@@ -177,28 +178,29 @@ impl Scan {
                     if !m.is_object() || hidden(m) {
                         continue;
                     }
-                    let recip = str_at(m, &["recipient"]);
-                    if !recip.is_empty() && recip != "all" {
+                    let recip = str_cow(m, &["recipient"]);
+                    if !recip.is_empty() && recip.as_ref() != "all" {
                         continue;
                     }
-                    let ch = str_at(m, &["channel"]);
-                    if !ch.is_empty() && ch != "final" {
+                    let ch = str_cow(m, &["channel"]);
+                    if !ch.is_empty() && ch.as_ref() != "final" {
                         continue;
                     }
-                    let status = str_at(m, &["status"]);
-                    if !status.is_empty() && status != "finished_successfully" {
+                    let status = str_cow(m, &["status"]);
+                    if !status.is_empty() && status.as_ref() != "finished_successfully" {
                         continue;
                     }
-                    let kind = str_at(m, &["content.content_type"]);
-                    if kind != "text" && kind != "multimodal_text" {
+                    let kind = str_cow(m, &["content.content_type"]);
+                    if kind.as_ref() != "text" && kind.as_ref() != "multimodal_text" {
                         continue;
                     }
-                    let role = role_of(&str_at(m, &["author.role"]));
-                    t.say(
-                        &str_at(m, &["id"]),
+                    let role = role_of(&str_cow(m, &["author.role"]));
+                    t.say_phase_cow(
+                        &str_cow(m, &["id"]),
                         role,
-                        &visible(field(m, "content.parts")),
+                        visible_cow(field(m, "content.parts")),
                         &event_time(m),
+                        crate::session::ReplyPhase::Unmarked,
                     );
                     t.commit();
                 }
@@ -207,18 +209,18 @@ impl Scan {
                 let Some(rows) = field(v, "chat_messages").and_then(list) else {
                     anyhow::bail!("missing Claude.ai chat_messages");
                 };
-                let mut idx_map: HashMap<String, &Value> = HashMap::with_capacity(rows.len());
+                let mut idx_map: HashMap<Cow<'_, str>, &Value> = HashMap::with_capacity(rows.len());
                 for x in rows {
-                    idx_map.insert(str_at(x, &["uuid"]), x);
+                    idx_map.insert(str_cow(x, &["uuid"]), x);
                 }
-                let leaf = str_at(v, &["current_leaf_message_uuid"]);
+                let leaf = str_cow(v, &["current_leaf_message_uuid"]);
                 let ordered: Vec<&Value> = if !leaf.is_empty() {
                     {
                         let t = self.tr_mut(t_idx);
                         for other in rows {
                             t.retract(
-                                &str_at(other, &["uuid"]),
-                                role_of(&str_at(other, &["sender"])),
+                                &str_cow(other, &["uuid"]),
+                                role_of(&str_cow(other, &["sender"])),
                             );
                         }
                     }
@@ -231,15 +233,18 @@ impl Scan {
                     if hidden(m) {
                         continue;
                     }
-                    let mut body = visible(field(m, "content"));
-                    if list_opt(field(m, "content")).is_empty() {
-                        body = str_at(m, &["text"]);
-                    }
-                    t.say(
-                        &str_at(m, &["uuid"]),
-                        role_of(&str_at(m, &["sender"])),
-                        &body,
+                    let content_field = field(m, "content");
+                    let body = if list_opt(content_field).is_empty() {
+                        str_cow(m, &["text"])
+                    } else {
+                        visible_cow(content_field)
+                    };
+                    t.say_phase_cow(
+                        &str_cow(m, &["uuid"]),
+                        role_of(&str_cow(m, &["sender"])),
+                        body,
                         &event_time(m),
+                        crate::session::ReplyPhase::Unmarked,
                     );
                     t.commit();
                 }
@@ -251,34 +256,35 @@ impl Scan {
                 let Some(rows) = rows else {
                     anyhow::bail!("missing Grok responses");
                 };
-                let mut idx_map: HashMap<String, &Value> = HashMap::with_capacity(rows.len());
-                let mut leaf = String::new();
-                let mut latest = String::new();
+                let mut idx_map: HashMap<Cow<'_, str>, &Value> = HashMap::with_capacity(rows.len());
+                let mut leaf: Cow<'_, str> = Cow::Borrowed("");
+                let mut latest: Cow<'_, str> = Cow::Borrowed("");
                 {
                     let t = self.tr_mut(t_idx);
                     for item in rows {
-                        let id = str_at(item, &["responseId"]);
-                        idx_map.insert(id.clone(), item);
-                        t.retract(&id, role_of(&str_at(item, &["sender"])));
-                        let ct = str_at(item, &["createTime"]);
+                        let id = str_cow(item, &["responseId"]);
+                        t.retract(&id, role_of(&str_cow(item, &["sender"])));
+                        let ct = str_cow(item, &["createTime"]);
                         if !bool_at(item, "partial")
-                            && !str_at(item, &["message"]).is_empty()
+                            && !str_cow(item, &["message"]).is_empty()
                             && ct >= latest
                         {
                             latest = ct;
-                            leaf = id;
+                            leaf = id.clone();
                         }
+                        idx_map.insert(id, item);
                     }
                 }
                 let chain = ancestors_from_ref_map(&idx_map, &leaf, "parentResponseId", true)?;
                 let t = self.tr_mut(t_idx);
                 for m in chain {
                     if !bool_at(m, "partial") {
-                        t.say(
-                            &str_at(m, &["responseId"]),
-                            role_of(&str_at(m, &["sender"])),
-                            &str_at(m, &["message"]),
+                        t.say_phase_cow(
+                            &str_cow(m, &["responseId"]),
+                            role_of(&str_cow(m, &["sender"])),
+                            str_cow(m, &["message"]),
                             &stamp(field(m, "createTime")),
+                            crate::session::ReplyPhase::Unmarked,
                         );
                         t.commit();
                     }
@@ -297,15 +303,21 @@ impl Scan {
                 turns.reverse();
                 let t = self.tr_mut(t_idx);
                 for item in turns {
-                    let id = string_value(arr_idx(arr_idx(Some(item), 0), 1));
-                    let prompt = string_value(arr_idx(arr_idx(arr_idx(Some(item), 2), 0), 0));
+                    let id = string_value_cow(arr_idx(arr_idx(Some(item), 0), 1));
+                    let prompt = string_value_cow(arr_idx(arr_idx(arr_idx(Some(item), 2), 0), 0));
                     let replies = arr_idx(Some(item), 3);
-                    let sel = string_value(arr_idx(replies, 3));
+                    let sel = string_value_cow(arr_idx(replies, 3));
                     let choices = list_opt(arr_idx(replies, 0));
                     t.say(&id, "user", &prompt, "");
                     for (i, c) in choices.iter().enumerate() {
-                        if string_value(arr_idx(Some(c), 0)) == sel || (sel.is_empty() && i == 0) {
-                            t.say(&id, "assistant", &visible(arr_idx(Some(c), 1)), "");
+                        if string_value_cow(arr_idx(Some(c), 0)) == sel || (sel.is_empty() && i == 0) {
+                            t.say_phase_cow(
+                                &id,
+                                "assistant",
+                                visible_cow(arr_idx(Some(c), 1)),
+                                "",
+                                crate::session::ReplyPhase::Unmarked,
+                            );
                             break;
                         }
                     }
@@ -338,7 +350,7 @@ impl Scan {
                 if !role.is_empty() {
                     let mut body = lines_buf.join("\n").trim().to_string();
                     if is_cursor && role == "user" {
-                        body = tag_body(&body, "user_query");
+                        body = tag_body(&body, "user_query").into_owned();
                     }
                     s.tr_mut(idx).public("", role, &body, "", true);
                 }
@@ -348,7 +360,12 @@ impl Scan {
 
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut fence = false;
-        let text = String::from_utf8_lossy(b).replace("\r\n", "\n");
+        let raw_utf8 = String::from_utf8_lossy(b);
+        let text: Cow<'_, str> = if raw_utf8.contains("\r\n") {
+            Cow::Owned(raw_utf8.replace("\r\n", "\n"))
+        } else {
+            raw_utf8
+        };
         for line in text.split('\n') {
             if is_aider {
                 if !fence && line.starts_with("# aider chat started at ") {
@@ -500,57 +517,60 @@ fn arr_idx(v: Option<&Value>, i: usize) -> Option<&Value> {
 
 fn ancestors_from_map<'a>(
     nodes: &'a serde_json::Map<String, Value>,
-    initial_leaf: &str,
+    initial_leaf: &'a str,
     parent_key: &str,
     allow_missing_root: bool,
 ) -> anyhow::Result<Vec<&'a Value>> {
     let mut chain = Vec::new();
-    let mut seen = HashSet::new();
-    let mut leaf = initial_leaf.to_string();
+    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut leaf: Cow<'a, str> = Cow::Borrowed(initial_leaf);
     while !leaf.is_empty()
-        && leaf != "00000000-0000-4000-8000-000000000000"
-        && leaf != "00000000-0000-0000-0000-000000000000"
+        && leaf.as_ref() != "00000000-0000-4000-8000-000000000000"
+        && leaf.as_ref() != "00000000-0000-0000-0000-000000000000"
     {
-        if !seen.insert(leaf.clone()) {
-            anyhow::bail!("cyclic conversation branch");
-        }
-        let Some(v) = nodes.get(&leaf) else {
+        let Some(v) = nodes.get(leaf.as_ref()) else {
+            if !seen.insert(leaf) {
+                anyhow::bail!("cyclic conversation branch");
+            }
             if allow_missing_root && !chain.is_empty() {
                 break;
             }
             anyhow::bail!("incomplete selected conversation branch");
         };
+        if !seen.insert(leaf) {
+            anyhow::bail!("cyclic conversation branch");
+        }
         chain.push(v);
-        leaf = str_at(v, &[parent_key]);
+        leaf = str_cow(v, &[parent_key]);
     }
     chain.reverse();
     Ok(chain)
 }
 
 fn ancestors_from_ref_map<'a>(
-    nodes: &HashMap<String, &'a Value>,
-    initial_leaf: &str,
+    nodes: &HashMap<Cow<'a, str>, &'a Value>,
+    initial_leaf: &'a str,
     parent_key: &str,
     allow_missing_root: bool,
 ) -> anyhow::Result<Vec<&'a Value>> {
     let mut chain = Vec::new();
-    let mut seen = HashSet::new();
-    let mut leaf = initial_leaf.to_string();
+    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut leaf: Cow<'a, str> = Cow::Borrowed(initial_leaf);
     while !leaf.is_empty()
-        && leaf != "00000000-0000-4000-8000-000000000000"
-        && leaf != "00000000-0000-0000-0000-000000000000"
+        && leaf.as_ref() != "00000000-0000-4000-8000-000000000000"
+        && leaf.as_ref() != "00000000-0000-0000-0000-000000000000"
     {
         if !seen.insert(leaf.clone()) {
             anyhow::bail!("cyclic conversation branch");
         }
-        let Some(&v) = nodes.get(&leaf) else {
+        let Some(&v) = nodes.get(leaf.as_ref()) else {
             if allow_missing_root && !chain.is_empty() {
                 break;
             }
             anyhow::bail!("incomplete selected conversation branch");
         };
         chain.push(v);
-        leaf = str_at(v, &[parent_key]);
+        leaf = str_cow(v, &[parent_key]);
     }
     chain.reverse();
     Ok(chain)
@@ -1153,7 +1173,9 @@ fn parse_html_doc(src: &str) -> HtmlNode {
                         decoded = rest.to_string();
                     }
                 }
-                decoded = decoded.replace('\0', "");
+                if decoded.as_bytes().contains(&0) {
+                    decoded = decoded.replace('\0', "");
+                }
                 if !decoded.is_empty() {
                     top.had_child = true;
                     top.children.push(HtmlNode::Text(decoded));
@@ -1240,7 +1262,11 @@ fn parse_html_doc(src: &str) -> HtmlNode {
                 initial_mode = false;
             }
             pos = end_pos;
-            let tag = raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase();
+            let tag = if raw_tag.as_bytes().contains(&0) {
+                raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase()
+            } else {
+                raw_tag.to_ascii_lowercase()
+            };
             if tag == "br" {
                 let top = stack.last_mut().unwrap();
                 top.had_child = true;
@@ -1298,7 +1324,11 @@ fn parse_html_doc(src: &str) -> HtmlNode {
                 initial_mode = false;
             }
             pos = end_pos;
-            let mut tag = raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase();
+            let mut tag = if raw_tag.as_bytes().contains(&0) {
+                raw_tag.replace('\0', "\u{FFFD}").to_ascii_lowercase()
+            } else {
+                raw_tag.to_ascii_lowercase()
+            };
             if tag == "image" {
                 tag = "img".to_string();
             }
@@ -1505,7 +1535,12 @@ fn scan_html_tag(src: &str, start: usize) -> Option<(usize, &str, Vec<String>, b
         {
             i += 1;
         }
-        let attr_name = src[attr_start..i].replace('\0', "\u{FFFD}");
+        let attr_slice = &src[attr_start..i];
+        let attr_name: Cow<'_, str> = if attr_slice.as_bytes().contains(&0) {
+            Cow::Owned(attr_slice.replace('\0', "\u{FFFD}"))
+        } else {
+            Cow::Borrowed(attr_slice)
+        };
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }

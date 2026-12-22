@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::Metadata;
 use std::path::Path;
 
@@ -123,20 +124,55 @@ fn should_escape(c: u8, mode: EncodeMode) -> bool {
 
 fn escape_into(out: &mut String, s: &str, mode: EncodeMode) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
+    let bytes = s.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
         if should_escape(b, mode) {
+            if clean_start < i {
+                out.push_str(&s[clean_start..i]);
+            }
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0f) as usize] as char);
-        } else {
-            out.push(b as char);
+            clean_start = i + 1;
         }
     }
+    if clean_start < bytes.len() {
+        out.push_str(&s[clean_start..]);
+    }
+}
+
+/// Appends `s` escaped identically to Go's `net/url.PathEscape` directly into `out`.
+#[inline]
+pub fn path_escape_into(out: &mut String, s: &str) {
+    escape_into(out, s, EncodeMode::PathSegment);
+}
+
+/// Escapes a string identically to Go's `net/url.PathEscape`, borrowing when no byte needs escaping.
+#[inline]
+pub fn path_escape_cow(s: &str) -> Cow<'_, str> {
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| should_escape(b, EncodeMode::PathSegment))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    escape_into(&mut out, s, EncodeMode::PathSegment);
+    Cow::Owned(out)
 }
 
 /// Escapes a string identically to Go's `net/url.PathEscape`.
 pub fn path_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| should_escape(b, EncodeMode::PathSegment))
+    {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
     escape_into(&mut out, s, EncodeMode::PathSegment);
     out
 }
@@ -203,13 +239,43 @@ pub fn clean_workspace(name: &str) -> String {
     }
 }
 
+#[inline]
+fn is_already_clean_posix(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if p == "/" || p == "." || p == ".." {
+        return true;
+    }
+    if b[b.len() - 1] == b'/' {
+        return false;
+    }
+    let mut seg_start = if b[0] == b'/' { 1 } else { 0 };
+    let mut i = seg_start;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' {
+            let seg = &b[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Lexically cleans a POSIX slash-separated path identically to Go's `path.Clean`.
 pub fn clean_posix(p: &str) -> String {
     if p.is_empty() {
         return ".".to_string();
     }
+    if is_already_clean_posix(p) {
+        return p.to_string();
+    }
     let rooted = p.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
+    let mut stack: Vec<&str> = Vec::with_capacity(16);
     for seg in p.split('/') {
         match seg {
             "" | "." => {}

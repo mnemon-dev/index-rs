@@ -11,7 +11,7 @@ use sessioninput::{OffsetReadResult, ReadOptions, ReadResult, RolloutSet, Sessio
 
 use crate::local_scanners::expand_user_home_path;
 use crate::schema::{
-    encode_locator_json, resolve_store_path, sorted_set_keys, sql_placeholders, CommitStats,
+    encode_locator_json, resolve_store_path, sorted_set_keys, sql_placeholders,
     FileBatch, FileCheckpoint, MessageInput, SessionInput, Store, Watermark, SCHEMA_VERSION,
 };
 use crate::sqlguard::{canonical_cwd, cwd_variants, Scope};
@@ -121,7 +121,6 @@ pub struct SyncEvent {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateFile {
-    pub selected_rollouts: Option<RolloutSet>,
     pub agent: String,
     pub path: String,
     pub format_kind: String,
@@ -384,18 +383,9 @@ fn sync_once(
         ws.last_full_walk = Some(Instant::now());
     }
 
-    let rollouts: Vec<String> = candidates
-        .iter()
-        .filter(|c| c.agent == "codex")
-        .map(|c| c.path.clone())
-        .collect();
-    let selected = sessioninput::new_rollout_set(&rollouts);
     let mut pri_files = Vec::new();
     let mut bg_files = Vec::new();
-    for mut c in candidates.iter().cloned() {
-        if c.agent == "codex" {
-            c.selected_rollouts = Some(selected.clone());
-        }
+    for c in candidates.iter().cloned() {
         if !opts.priority_cwd.is_empty() && c.priority > 0 {
             pri_files.push(c);
         } else {
@@ -420,9 +410,16 @@ fn sync_once(
         emit_progress("indexing", "", total_files, 0, 0, 0, 0, 0, 0, 0, true);
     }
     let mut cwd_set: HashSet<String> = HashSet::new();
+    let mut lazy_rollouts: Option<RolloutSet> = None;
+
+    const TX_BATCH_MAX_FILES: usize = 64;
+    const TX_BATCH_MAX_BYTES: usize = 4 << 20;
+    const MAX_IN_FLIGHT_FILES: usize = 24;
 
     for (batch_idx, files) in [pri_files, bg_files].into_iter().enumerate() {
         let had_pri = batch_idx == 0 && !files.is_empty();
+        let mut work_items: Vec<SyncWorkItem> = Vec::new();
+
         for cf in files {
             opts.cancel.check()?;
             if !is_initial {
@@ -434,88 +431,479 @@ fn sync_once(
                     }
                 }
             }
-            let f_start = Instant::now();
             let prev_opt = ws.checkpoints.get(&cf.path).cloned();
             let existed = prev_opt.is_some();
-            let prev = prev_opt.unwrap_or_default();
-            let (sk, stats, updated_cp, ferr) = sync_file(store, &cf, prev, existed);
-            if let Some(cp) = updated_cp {
-                ws.checkpoints.insert(cf.path.clone(), cp);
+            let mut prev = prev_opt.unwrap_or_default();
+            let parser_version = sessioninput::parser_version(&cf.agent, &cf.format_kind);
+            let same_file = existed && prev.inode == cf.inode;
+            let mut unchanged =
+                same_file && prev.size_bytes == cf.size && prev.mtime_ns == cf.mtime_ns;
+            let reproject = existed
+                && (prev.empty_fork || prev.legacy_replies)
+                && prev.agent == cf.agent
+                && prev.parser_version < parser_version;
+            if reproject {
+                unchanged = false;
+                prev.byte_offset = 0;
+                prev.line_count = 0;
+                prev.tail_anchor_digest.clear();
             }
-            let dur = f_start.elapsed();
-            if !sk
-                && (dur >= SLOW_PARSE_THRESHOLD
-                    || (cf.format_kind != "jsonl" && cf.size >= LARGE_NON_APPEND_FILE_BYTES))
-            {
-                let max_cd =
-                    if cf.format_kind != "jsonl" && cf.size >= HUGE_NON_APPEND_FILE_BYTES {
-                        MAX_HUGE_FILE_COOLDOWN
-                    } else {
-                        MAX_LARGE_FILE_COOLDOWN
-                    };
-                let cd = (dur * 4).max(MIN_LARGE_FILE_COOLDOWN).min(max_cd);
-                ws.cooldown_until.insert(cf.path.clone(), Instant::now() + cd);
-            }
-            processed += 1;
-            if ferr.is_some() {
-                errs += 1;
-                if is_initial || opts.rebuild || scanned > 0 {
-                    emit_progress(
-                        "indexing",
-                        &cf.agent,
-                        total_files,
-                        processed,
-                        scanned,
-                        skipped,
-                        sess_upd,
-                        written,
-                        docs_written,
-                        errs,
-                        false,
-                    );
+            let need_time_repair = !reproject
+                && same_file
+                && cf.format_kind == "jsonl"
+                && prev.agent == cf.agent
+                && prev.parser_version < parser_version
+                && prev.missing_time
+                && cf.agent != "codex";
+
+            let mut sqlite_wm = String::new();
+            if !need_time_repair {
+                if cf.format_kind == "sqlite" {
+                    sqlite_wm = compute_sqlite_watermark(&cf.path, cf.size, cf.mtime_ns);
+                    if same_file
+                        && prev.sqlite_watermark == sqlite_wm
+                        && prev.parser_version >= parser_version
+                    {
+                        processed += 1;
+                        skipped += 1;
+                        if is_initial || opts.rebuild {
+                            emit_progress(
+                                "indexing",
+                                &cf.agent,
+                                total_files,
+                                processed,
+                                scanned,
+                                skipped,
+                                sess_upd,
+                                written,
+                                docs_written,
+                                errs,
+                                false,
+                            );
+                        }
+                        continue;
+                    }
+                } else if unchanged {
+                    processed += 1;
+                    skipped += 1;
+                    if is_initial || opts.rebuild {
+                        emit_progress(
+                            "indexing",
+                            &cf.agent,
+                            total_files,
+                            processed,
+                            scanned,
+                            skipped,
+                            sess_upd,
+                            written,
+                            docs_written,
+                            errs,
+                            false,
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
-            if sk {
-                skipped += 1;
-                if is_initial || opts.rebuild {
-                    emit_progress(
-                        "indexing",
-                        &cf.agent,
-                        total_files,
-                        processed,
-                        scanned,
-                        skipped,
-                        sess_upd,
-                        written,
-                        docs_written,
-                        errs,
-                        false,
-                    );
+
+            work_items.push(SyncWorkItem {
+                cf,
+                prev,
+                parser_version,
+                sqlite_wm,
+                unchanged,
+                need_time_repair,
+            });
+        }
+
+        if !work_items.is_empty() {
+            if lazy_rollouts.is_none() && work_items.iter().any(|w| w.cf.agent == "codex") {
+                let rollouts: Vec<String> = candidates
+                    .iter()
+                    .filter(|c| c.agent == "codex")
+                    .map(|c| c.path.clone())
+                    .collect();
+                lazy_rollouts = Some(sessioninput::new_rollout_set(&rollouts));
+            }
+            let selected_ref = lazy_rollouts.as_ref();
+
+            let mut tx_batches: Vec<FileBatch> =
+                Vec::with_capacity(work_items.len().min(TX_BATCH_MAX_FILES));
+            let mut tx_metas: Vec<PendingSyncMeta> =
+                Vec::with_capacity(work_items.len().min(TX_BATCH_MAX_FILES));
+            let mut tx_bytes = 0usize;
+
+            let flush_pending = |tx_batches: &mut Vec<FileBatch>,
+                                 tx_metas: &mut Vec<PendingSyncMeta>,
+                                 tx_bytes: &mut usize,
+                                 ws: &mut WatchSyncState,
+                                 processed: &mut usize,
+                                 scanned: &mut usize,
+                                 errs: &mut usize,
+                                 sess_upd: &mut usize,
+                                 written: &mut usize,
+                                 removed: &mut usize,
+                                 cwd_set: &mut HashSet<String>,
+                                 emit_p: &mut dyn FnMut(
+                &str,
+                &str,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                bool,
+            )| {
+                if tx_batches.is_empty() {
+                    return;
                 }
-                continue;
+                let batches = std::mem::take(tx_batches);
+                let metas = std::mem::take(tx_metas);
+                *tx_bytes = 0;
+
+                match store.commit_file_batches(batches) {
+                    Ok((stats, committed_cps)) => {
+                        *sess_upd += stats.sessions_updated;
+                        *written += stats.messages_written;
+                        *removed += stats.messages_removed;
+                        for c in stats.touched_cwds {
+                            cwd_set.insert(c);
+                        }
+                        let mut last_agent = String::new();
+                        for (meta, cp) in metas.into_iter().zip(committed_cps.into_iter()) {
+                            ws.checkpoints.insert(meta.path.clone(), cp);
+                            if meta.err.is_none()
+                                && (meta.parse_dur >= SLOW_PARSE_THRESHOLD
+                                    || (meta.format_kind != "jsonl"
+                                        && meta.size >= LARGE_NON_APPEND_FILE_BYTES))
+                            {
+                                let max_cd = if meta.format_kind != "jsonl"
+                                    && meta.size >= HUGE_NON_APPEND_FILE_BYTES
+                                {
+                                    MAX_HUGE_FILE_COOLDOWN
+                                } else {
+                                    MAX_LARGE_FILE_COOLDOWN
+                                };
+                                let cd = (meta.parse_dur * 4)
+                                    .max(MIN_LARGE_FILE_COOLDOWN)
+                                    .min(max_cd);
+                                ws.cooldown_until.insert(meta.path, Instant::now() + cd);
+                            }
+                            *processed += 1;
+                            if meta.err.is_some() {
+                                *errs += 1;
+                            } else {
+                                *scanned += 1;
+                            }
+                            last_agent = meta.agent;
+                        }
+                        if is_initial || opts.rebuild || *scanned > 0 {
+                            emit_p(
+                                "indexing",
+                                &last_agent,
+                                total_files,
+                                *processed,
+                                *scanned,
+                                skipped,
+                                *sess_upd,
+                                *written,
+                                docs_written,
+                                *errs,
+                                false,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        *processed += metas.len();
+                        *errs += metas.len();
+                        if let Some(last) = metas.last() {
+                            if is_initial || opts.rebuild || *scanned > 0 {
+                                emit_p(
+                                    "indexing",
+                                    &last.agent,
+                                    total_files,
+                                    *processed,
+                                    *scanned,
+                                    skipped,
+                                    *sess_upd,
+                                    *written,
+                                    docs_written,
+                                    *errs,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            };
+
+            let handle_parsed = |item: &SyncWorkItem,
+                                     parsed: ParsedSyncOutcome,
+                                     tx_batches: &mut Vec<FileBatch>,
+                                     tx_metas: &mut Vec<PendingSyncMeta>,
+                                     tx_bytes: &mut usize,
+                                     ws: &mut WatchSyncState,
+                                     processed: &mut usize,
+                                     scanned: &mut usize,
+                                     errs: &mut usize,
+                                     sess_upd: &mut usize,
+                                     written: &mut usize,
+                                     removed: &mut usize,
+                                     cwd_set: &mut HashSet<String>,
+                                     emit_p: &mut dyn FnMut(
+                &str,
+                &str,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                bool,
+            )| {
+                match parsed {
+                    ParsedSyncOutcome::TimeRepair {
+                        sessions_res,
+                        follow_up,
+                    } => {
+                        flush_pending(
+                            tx_batches,
+                            tx_metas,
+                            tx_bytes,
+                            ws,
+                            processed,
+                            scanned,
+                            errs,
+                            sess_upd,
+                            written,
+                            removed,
+                            cwd_set,
+                            emit_p,
+                        );
+                        match sessions_res {
+                            Err(_) => {
+                                *processed += 1;
+                                *errs += 1;
+                            }
+                            Ok(sessions) => {
+                                if store
+                                    .restore_log_times(&item.prev, item.parser_version, &sessions)
+                                    .is_err()
+                                {
+                                    *processed += 1;
+                                    *errs += 1;
+                                } else {
+                                    let mut updated_prev = item.prev.clone();
+                                    updated_prev.parser_version = item.parser_version;
+                                    if let Some((batch, meta, est_bytes)) = follow_up {
+                                        *tx_bytes += est_bytes;
+                                        tx_batches.push(batch);
+                                        tx_metas.push(meta);
+                                        flush_pending(
+                                            tx_batches,
+                                            tx_metas,
+                                            tx_bytes,
+                                            ws,
+                                            processed,
+                                            scanned,
+                                            errs,
+                                            sess_upd,
+                                            written,
+                                            removed,
+                                            cwd_set,
+                                            emit_p,
+                                        );
+                                    } else {
+                                        ws.checkpoints.insert(item.cf.path.clone(), updated_prev);
+                                        *processed += 1;
+                                        *scanned += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if is_initial || opts.rebuild || *scanned > 0 {
+                            emit_p(
+                                "indexing",
+                                &item.cf.agent,
+                                total_files,
+                                *processed,
+                                *scanned,
+                                skipped,
+                                *sess_upd,
+                                *written,
+                                docs_written,
+                                *errs,
+                                false,
+                            );
+                        }
+                    }
+                    ParsedSyncOutcome::Batch {
+                        batch,
+                        meta,
+                        est_bytes,
+                    } => {
+                        *tx_bytes += est_bytes;
+                        tx_batches.push(batch);
+                        tx_metas.push(meta);
+                        if tx_batches.len() >= TX_BATCH_MAX_FILES || *tx_bytes >= TX_BATCH_MAX_BYTES
+                        {
+                            flush_pending(
+                                tx_batches,
+                                tx_metas,
+                                tx_bytes,
+                                ws,
+                                processed,
+                                scanned,
+                                errs,
+                                sess_upd,
+                                written,
+                                removed,
+                                cwd_set,
+                                emit_p,
+                            );
+                        }
+                    }
+                }
+            };
+
+            if work_items.len() == 1 {
+                opts.cancel.check()?;
+                let item = &work_items[0];
+                let parsed = parse_sync_work_item(item, selected_ref);
+                handle_parsed(
+                    item,
+                    parsed,
+                    &mut tx_batches,
+                    &mut tx_metas,
+                    &mut tx_bytes,
+                    ws,
+                    &mut processed,
+                    &mut scanned,
+                    &mut errs,
+                    &mut sess_upd,
+                    &mut written,
+                    &mut removed,
+                    &mut cwd_set,
+                    &mut emit_progress,
+                );
+            } else {
+                let n_work = work_items.len();
+                let num_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(n_work);
+                let next_claim = std::sync::atomic::AtomicUsize::new(0);
+                let gate =
+                    parking_lot::Mutex::new((MAX_IN_FLIGHT_FILES, false));
+                let gate_cv = parking_lot::Condvar::new();
+                let (res_tx, res_rx) =
+                    std::sync::mpsc::channel::<(usize, ParsedSyncOutcome)>();
+                let items_slice: &[SyncWorkItem] = &work_items;
+                let cancel_ref = &opts.cancel;
+
+                let loop_res: Result<(), IndexError> = std::thread::scope(|s| {
+                    for _ in 0..num_workers {
+                        let claim_ref = &next_claim;
+                        let gate_ref = &gate;
+                        let cv_ref = &gate_cv;
+                        let tx_w = res_tx.clone();
+                        s.spawn(move || loop {
+                            if cancel_ref.is_cancelled() {
+                                break;
+                            }
+                            let idx =
+                                claim_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= n_work {
+                                break;
+                            }
+                            {
+                                let mut g = gate_ref.lock();
+                                while idx >= g.0 && !g.1 && !cancel_ref.is_cancelled() {
+                                    cv_ref.wait(&mut g);
+                                }
+                                if g.1 || cancel_ref.is_cancelled() {
+                                    break;
+                                }
+                            }
+                            let parsed = parse_sync_work_item(&items_slice[idx], selected_ref);
+                            if tx_w.send((idx, parsed)).is_err() {
+                                break;
+                            }
+                        });
+                    }
+                    drop(res_tx);
+
+                    let mut reorder: BTreeMap<usize, ParsedSyncOutcome> = BTreeMap::new();
+                    let mut next_expect = 0usize;
+
+                    while next_expect < n_work {
+                        if let Err(e) = cancel_ref.check() {
+                            let mut g = gate.lock();
+                            g.1 = true;
+                            gate_cv.notify_all();
+                            return Err(e);
+                        }
+                        let Ok((idx, parsed)) = res_rx.recv() else {
+                            break;
+                        };
+                        reorder.insert(idx, parsed);
+                        while let Some(ready) = reorder.remove(&next_expect) {
+                            let cur_idx = next_expect;
+                            next_expect += 1;
+                            {
+                                let mut g = gate.lock();
+                                g.0 = next_expect + MAX_IN_FLIGHT_FILES;
+                                gate_cv.notify_all();
+                            }
+                            handle_parsed(
+                                &items_slice[cur_idx],
+                                ready,
+                                &mut tx_batches,
+                                &mut tx_metas,
+                                &mut tx_bytes,
+                                ws,
+                                &mut processed,
+                                &mut scanned,
+                                &mut errs,
+                                &mut sess_upd,
+                                &mut written,
+                                &mut removed,
+                                &mut cwd_set,
+                                &mut emit_progress,
+                            );
+                        }
+                    }
+                    {
+                        let mut g = gate.lock();
+                        g.1 = true;
+                        gate_cv.notify_all();
+                    }
+                    Ok(())
+                });
+                loop_res?;
             }
-            scanned += 1;
-            sess_upd += stats.sessions_updated;
-            written += stats.messages_written;
-            removed += stats.messages_removed;
-            for c in stats.touched_cwds {
-                cwd_set.insert(c);
-            }
-            emit_progress(
-                "indexing",
-                &cf.agent,
-                total_files,
-                processed,
-                scanned,
-                skipped,
-                sess_upd,
-                written,
-                docs_written,
-                errs,
-                false,
+
+            flush_pending(
+                &mut tx_batches,
+                &mut tx_metas,
+                &mut tx_bytes,
+                ws,
+                &mut processed,
+                &mut scanned,
+                &mut errs,
+                &mut sess_upd,
+                &mut written,
+                &mut removed,
+                &mut cwd_set,
+                &mut emit_progress,
             );
         }
+
         if had_pri && is_initial {
             if let Some(ref cb) = opts.on_event {
                 let wm = store
@@ -925,7 +1313,6 @@ pub(crate) fn walk_source_root(
             if info.is_file() && seen.insert(abs_str.clone()) {
                 let pri = compute_candidate_priority(&abs_str, &info, pri_clean, pri_base, known_pri);
                 out.push(CandidateFile {
-                    selected_rollouts: None,
                     agent: src.agent.clone(),
                     path: abs_str.clone(),
                     format_kind: classify_format_kind(&abs_str).to_string(),
@@ -1000,7 +1387,6 @@ fn walk_dir_recursive(
         };
         let pri = compute_candidate_priority(&p_str, &fi, pri_clean, pri_base, known_pri);
         out.push(CandidateFile {
-            selected_rollouts: None,
             agent: agent.to_string(),
             path: p_str.clone(),
             format_kind: classify_format_kind(&p_str).to_string(),
@@ -1079,9 +1465,20 @@ fn compute_candidate_priority(
 pub(crate) fn read_session_log(
     file: &CandidateFile,
     inode: i64,
+    offset: i64,
+    lines: usize,
+    anchor: &str,
+) -> Result<OffsetReadResult, IndexError> {
+    read_session_log_with_rollouts(file, inode, offset, lines, anchor, None)
+}
+
+fn read_session_log_with_rollouts(
+    file: &CandidateFile,
+    inode: i64,
     mut offset: i64,
     mut lines: usize,
     anchor: &str,
+    selected_rollouts: Option<&RolloutSet>,
 ) -> Result<OffsetReadResult, IndexError> {
     let mut valid = file.inode == inode && offset > 0 && offset < file.size && !anchor.is_empty();
     if valid {
@@ -1097,116 +1494,140 @@ pub(crate) fn read_session_log(
     let opts = ReadOptions {
         final_replies_only: true,
         no_split: true,
-        selected_rollouts: file.selected_rollouts.clone(),
+        selected_rollouts: if file.agent == "codex" {
+            selected_rollouts.cloned()
+        } else {
+            None
+        },
         max_message_bytes: 0,
     };
     sessioninput::read_from_offset(&file.agent, &file.path, offset, lines, &opts)
         .map_err(|e| IndexError::msg(e.to_string()))
 }
 
-fn sync_file(
-    store: &Store,
-    cf: &CandidateFile,
-    mut prev: FileCheckpoint,
-    existed: bool,
-) -> (bool, CommitStats, Option<FileCheckpoint>, Option<IndexError>) {
-    let mut sqlite_wm = String::new();
-    let parser_version = sessioninput::parser_version(&cf.agent, &cf.format_kind);
-    let same_file = existed && prev.inode == cf.inode;
-    let mut unchanged = same_file && prev.size_bytes == cf.size && prev.mtime_ns == cf.mtime_ns;
-    let reproject = existed
-        && (prev.empty_fork || prev.legacy_replies)
-        && prev.agent == cf.agent
-        && prev.parser_version < parser_version;
-    if reproject {
-        unchanged = false;
-        prev.byte_offset = 0;
-        prev.line_count = 0;
-        prev.tail_anchor_digest.clear();
-    }
-    if !reproject
-        && same_file
-        && cf.format_kind == "jsonl"
-        && prev.agent == cf.agent
-        && prev.parser_version < parser_version
-        && prev.missing_time
-        && cf.agent != "codex"
-    {
-        let sessions = match export_sessions(&cf.agent, std::slice::from_ref(&cf.path)) {
-            Ok(s) => s,
-            Err(e) => return (false, CommitStats::default(), None, Some(e)),
-        };
-        if let Err(e) = store.restore_log_times(&prev, parser_version, &sessions) {
-            return (false, CommitStats::default(), None, Some(e));
-        }
-        prev.parser_version = parser_version;
-        if unchanged {
-            return (false, CommitStats::default(), Some(prev), None);
-        }
-    }
-    if cf.format_kind == "sqlite" {
-        sqlite_wm = compute_sqlite_watermark(&cf.path, cf.size, cf.mtime_ns);
-        if same_file && prev.sqlite_watermark == sqlite_wm && prev.parser_version >= parser_version
-        {
-            return (true, CommitStats::default(), None, None);
-        }
-    } else if unchanged {
-        return (true, CommitStats::default(), None, None);
-    }
+struct SyncWorkItem {
+    cf: CandidateFile,
+    prev: FileCheckpoint,
+    parser_version: i32,
+    sqlite_wm: String,
+    unchanged: bool,
+    need_time_repair: bool,
+}
 
-    let (res, new_offset, line_count, tail_anchor, full_scan) = if cf.format_kind == "jsonl" {
-        match read_session_log(
+struct PendingSyncMeta {
+    path: String,
+    agent: String,
+    format_kind: String,
+    size: i64,
+    parse_dur: Duration,
+    err: Option<IndexError>,
+}
+
+enum ParsedSyncOutcome {
+    Batch {
+        batch: FileBatch,
+        meta: PendingSyncMeta,
+        est_bytes: usize,
+    },
+    TimeRepair {
+        sessions_res: Result<Vec<SessionInput>, IndexError>,
+        follow_up: Option<(FileBatch, PendingSyncMeta, usize)>,
+    },
+}
+
+fn estimate_batch_bytes(batch: &FileBatch) -> usize {
+    let mut total = 256usize;
+    for s in &batch.sessions {
+        total += 128;
+        for m in &s.messages {
+            total += m.dialogue_text.len() + 96;
+        }
+    }
+    total
+}
+
+fn parse_file_to_batch(
+    cf: &CandidateFile,
+    prev: &FileCheckpoint,
+    parser_version: i32,
+    sqlite_wm: String,
+    selected_rollouts: Option<&RolloutSet>,
+) -> (FileBatch, PendingSyncMeta, usize) {
+    let f_start = Instant::now();
+    let read_outcome = if cf.format_kind == "jsonl" {
+        read_session_log_with_rollouts(
             cf,
             prev.inode,
             prev.byte_offset,
             prev.line_count,
             &prev.tail_anchor_digest,
-        ) {
-            Ok(delta) => (
+            selected_rollouts,
+        )
+        .map(|delta| {
+            (
                 delta.result,
                 delta.new_offset,
                 delta.line_count,
                 delta.tail_anchor_digest,
                 delta.fell_back_full,
-            ),
-            Err(err) => {
-                let err_cp = FileCheckpoint {
-                    file_id: prev.file_id,
-                    agent: cf.agent.clone(),
-                    path: cf.path.clone(),
-                    format_kind: cf.format_kind.clone(),
-                    inode: cf.inode,
-                    size_bytes: cf.size,
-                    mtime_ns: cf.mtime_ns,
-                    sqlite_watermark: sqlite_wm,
-                    lifecycle_state: "active".to_string(),
-                    last_error: err.to_string(),
-                    ..Default::default()
-                };
-                let _ = store.commit_file_batch(FileBatch {
-                    file: err_cp.clone(),
-                    sessions: Vec::new(),
-                    full_session_scan: false,
-                });
-                return (false, CommitStats::default(), Some(err_cp), Some(err));
-            }
-        }
+            )
+        })
     } else {
         let opts = ReadOptions {
             final_replies_only: true,
             no_split: true,
-            selected_rollouts: cf.selected_rollouts.clone(),
+            selected_rollouts: if cf.agent == "codex" {
+                selected_rollouts.cloned()
+            } else {
+                None
+            },
             max_message_bytes: 0,
         };
-        match sessioninput::read_paths_with_options(
-            &cf.agent,
-            std::slice::from_ref(&cf.path),
-            &opts,
-        ) {
-            Ok(r) => (r, cf.size, 0usize, String::new(), true),
-            Err(e) => {
-                let err = IndexError::msg(e.to_string());
-                let err_cp = FileCheckpoint {
+        sessioninput::read_paths_with_options(&cf.agent, std::slice::from_ref(&cf.path), &opts)
+            .map(|r| (r, cf.size, 0usize, String::new(), true))
+            .map_err(|e| IndexError::msg(e.to_string()))
+    };
+
+    let parse_dur = f_start.elapsed();
+    match read_outcome {
+        Err(err) => {
+            let err_cp = FileCheckpoint {
+                file_id: prev.file_id,
+                agent: cf.agent.clone(),
+                path: cf.path.clone(),
+                format_kind: cf.format_kind.clone(),
+                inode: cf.inode,
+                size_bytes: cf.size,
+                mtime_ns: cf.mtime_ns,
+                sqlite_watermark: sqlite_wm,
+                lifecycle_state: "active".to_string(),
+                last_error: err.to_string(),
+                ..Default::default()
+            };
+            let batch = FileBatch {
+                file: err_cp,
+                sessions: Vec::new(),
+                full_session_scan: false,
+            };
+            let meta = PendingSyncMeta {
+                path: cf.path.clone(),
+                agent: cf.agent.clone(),
+                format_kind: cf.format_kind.clone(),
+                size: cf.size,
+                parse_dur,
+                err: Some(err),
+            };
+            (batch, meta, 256)
+        }
+        Ok((res, new_offset, line_count, tail_anchor, full_scan)) => {
+            let loc_kind = locator_kind_for_format(&cf.format_kind);
+            let life_state = if cf.format_kind == "zst" || cf.format_kind == "zip" {
+                "archived"
+            } else {
+                "active"
+            };
+            let mut batch = FileBatch {
+                file: FileCheckpoint {
                     file_id: prev.file_id,
                     agent: cf.agent.clone(),
                     path: cf.path.clone(),
@@ -1214,56 +1635,71 @@ fn sync_file(
                     inode: cf.inode,
                     size_bytes: cf.size,
                     mtime_ns: cf.mtime_ns,
+                    byte_offset: new_offset,
+                    line_count,
+                    tail_anchor_digest: tail_anchor,
                     sqlite_watermark: sqlite_wm,
-                    lifecycle_state: "active".to_string(),
-                    last_error: err.to_string(),
+                    parser_version,
+                    lifecycle_state: life_state.to_string(),
                     ..Default::default()
-                };
-                let _ = store.commit_file_batch(FileBatch {
-                    file: err_cp.clone(),
-                    sessions: Vec::new(),
-                    full_session_scan: false,
-                });
-                return (false, CommitStats::default(), Some(err_cp), Some(err));
+                },
+                sessions: Vec::with_capacity(res.sessions.len()),
+                full_session_scan: full_scan,
+            };
+            for s in res.sessions {
+                batch
+                    .sessions
+                    .push(project_session(s, loc_kind, life_state));
             }
+            let est = estimate_batch_bytes(&batch);
+            let meta = PendingSyncMeta {
+                path: cf.path.clone(),
+                agent: cf.agent.clone(),
+                format_kind: cf.format_kind.clone(),
+                size: cf.size,
+                parse_dur,
+                err: None,
+            };
+            (batch, meta, est)
         }
-    };
-
-    let loc_kind = locator_kind_for_format(&cf.format_kind);
-    let life_state = if cf.format_kind == "zst" || cf.format_kind == "zip" {
-        "archived"
-    } else {
-        "active"
-    };
-    let mut batch = FileBatch {
-        file: FileCheckpoint {
-            agent: cf.agent.clone(),
-            path: cf.path.clone(),
-            format_kind: cf.format_kind.clone(),
-            inode: cf.inode,
-            size_bytes: cf.size,
-            mtime_ns: cf.mtime_ns,
-            byte_offset: new_offset,
-            line_count,
-            tail_anchor_digest: tail_anchor,
-            sqlite_watermark: sqlite_wm,
-            parser_version,
-            lifecycle_state: life_state.to_string(),
-            ..Default::default()
-        },
-        sessions: Vec::with_capacity(res.sessions.len()),
-        full_session_scan: full_scan,
-    };
-    for s in res.sessions {
-        batch
-            .sessions
-            .push(project_session(s, loc_kind, life_state));
     }
-    let mut cp = batch.file.clone();
-    cp.file_id = prev.file_id;
-    match store.commit_file_batch(batch) {
-        Ok(stats) => (false, stats, Some(cp), None),
-        Err(err) => (false, CommitStats::default(), None, Some(err)),
+}
+
+fn parse_sync_work_item(
+    item: &SyncWorkItem,
+    selected_rollouts: Option<&RolloutSet>,
+) -> ParsedSyncOutcome {
+    if item.need_time_repair {
+        let sessions_res = export_sessions(&item.cf.agent, std::slice::from_ref(&item.cf.path));
+        let follow_up = if sessions_res.is_ok() && !item.unchanged {
+            let mut updated_prev = item.prev.clone();
+            updated_prev.parser_version = item.parser_version;
+            Some(parse_file_to_batch(
+                &item.cf,
+                &updated_prev,
+                item.parser_version,
+                item.sqlite_wm.clone(),
+                selected_rollouts,
+            ))
+        } else {
+            None
+        };
+        return ParsedSyncOutcome::TimeRepair {
+            sessions_res,
+            follow_up,
+        };
+    }
+    let (batch, meta, est_bytes) = parse_file_to_batch(
+        &item.cf,
+        &item.prev,
+        item.parser_version,
+        item.sqlite_wm.clone(),
+        selected_rollouts,
+    );
+    ParsedSyncOutcome::Batch {
+        batch,
+        meta,
+        est_bytes,
     }
 }
 
@@ -1332,9 +1768,211 @@ pub fn export_sessions(format: &str, paths: &[String]) -> Result<Vec<SessionInpu
         selected_rollouts: None,
         max_message_bytes: 0,
     };
+    if !paths.is_empty() {
+        if let Some(par_sessions) = try_export_sessions_parallel(format, paths) {
+            return Ok(par_sessions);
+        }
+    }
     let result = sessioninput::read_paths_with_options(format, paths, &opts)
         .map_err(|e| IndexError::msg(e.to_string()))?;
     project_export(result)
+}
+
+fn collect_export_dir_files(
+    cur: &Path,
+    root: &Path,
+    f: &sessioninput::Format,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) -> Option<()> {
+    let rd = fs::read_dir(cur).ok()?;
+    let mut entries = Vec::new();
+    for item in rd {
+        entries.push(item.ok()?);
+    }
+    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for entry in entries {
+        let p = entry.path();
+        let ft = entry.file_type().ok()?;
+        if ft.is_dir() {
+            let name = entry.file_name();
+            if p != root && (name == ".git" || name == "node_modules") {
+                continue;
+            }
+            collect_export_dir_files(&p, root, f, seen, out)?;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let p_str = p.to_string_lossy().into_owned();
+        if !f.matches(&slash_path(&p_str)) {
+            continue;
+        }
+        if classify_format_kind(&p_str) == "sqlite" || !f.snapshot_group(&p_str).is_empty() {
+            return None;
+        }
+        if seen.insert(p_str.clone()) {
+            out.push(p_str);
+        }
+    }
+    Some(())
+}
+
+fn try_export_sessions_parallel(format: &str, paths: &[String]) -> Option<Vec<SessionInput>> {
+    let f = sessioninput::format_by_id(format)?;
+    if matches!(f.id.as_str(), "deepseek-harness" | "vibe" | "grok" | "tau")
+        || f.family == "antigravity"
+    {
+        return None;
+    }
+    let mut canon_paths: Vec<String> = Vec::with_capacity(paths.len().max(16));
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(paths.len().max(16));
+    let mut canon_dirs: HashMap<PathBuf, PathBuf> = HashMap::with_capacity(8);
+    for p in paths {
+        let abs = fileidentity::abs_lexical(p).unwrap_or_else(|| p.clone());
+        let sym_meta = fs::symlink_metadata(&abs).ok()?;
+        if sym_meta.file_type().is_symlink() {
+            return None;
+        }
+        if sym_meta.is_dir() {
+            let canon = fs::canonicalize(&abs).ok()?;
+            collect_export_dir_files(&canon, &canon, &f, &mut seen_paths, &mut canon_paths)?;
+        } else if sym_meta.is_file() {
+            let abs_path = Path::new(&abs);
+            let canon = match (abs_path.parent(), abs_path.file_name()) {
+                (Some(parent), Some(fname)) if !parent.as_os_str().is_empty() => {
+                    let cp = if let Some(existing) = canon_dirs.get(parent) {
+                        existing.clone()
+                    } else {
+                        let resolved = fs::canonicalize(parent).ok()?;
+                        canon_dirs.insert(parent.to_path_buf(), resolved.clone());
+                        resolved
+                    };
+                    cp.join(fname)
+                }
+                _ => fs::canonicalize(&abs).ok()?,
+            };
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !f.snapshot_group(&canon_str).is_empty() {
+                return None;
+            }
+            if seen_paths.insert(canon_str.clone()) {
+                canon_paths.push(canon_str);
+            }
+        } else {
+            return None;
+        }
+    }
+    if canon_paths.len() < 4 {
+        return None;
+    }
+    canon_paths.sort();
+
+    let selected_rollouts = if f.family == "rollout" {
+        Some(sessioninput::new_rollout_set(&canon_paths))
+    } else {
+        None
+    };
+    let par_opts = ReadOptions {
+        final_replies_only: true,
+        no_split: true,
+        selected_rollouts,
+        max_message_bytes: 0,
+    };
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if max_workers <= 1 {
+        return None;
+    }
+
+    let mut seen_session_ids: HashSet<String> = HashSet::with_capacity(canon_paths.len());
+    let mut projected: Vec<(String, SessionInput)> = Vec::with_capacity(canon_paths.len());
+    const CHUNK_SIZE: usize = 64;
+
+    for chunk in canon_paths.chunks(CHUNK_SIZE) {
+        let n_chunk = chunk.len();
+        let workers = max_workers.min(n_chunk);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let mut slots: Vec<Option<Vec<(String, String, SessionInput)>>> =
+            (0..n_chunk).map(|_| None).collect();
+        let slots_mu = parking_lot::Mutex::new(&mut slots);
+        let opts_ref = &par_opts;
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let idx_ref = &next_idx;
+                let abort_ref = &aborted;
+                let out_ref = &slots_mu;
+                s.spawn(move || {
+                    let mut cwd_cache: HashMap<String, String> = HashMap::with_capacity(8);
+                    loop {
+                        if abort_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_chunk {
+                            break;
+                        }
+                        let res = match sessioninput::read_paths_with_options(
+                            format,
+                            std::slice::from_ref(&chunk[i]),
+                            opts_ref,
+                        ) {
+                            Ok(r) if r.diagnostics.is_empty() => r,
+                            _ => {
+                                abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        };
+                        let mut items = Vec::with_capacity(res.sessions.len());
+                        for mut sess in res.sessions {
+                            let source_id = sess.source_id.clone();
+                            let raw_id = sess.id.clone();
+                            let kind = sess
+                                .artifacts
+                                .first()
+                                .map(|a| locator_kind_for_format(classify_format_kind(a)))
+                                .unwrap_or("opaque");
+                            let raw_cwd = std::mem::take(&mut sess.cwd);
+                            let canon_c = if raw_cwd.is_empty() {
+                                String::new()
+                            } else if let Some(c) = cwd_cache.get(&raw_cwd) {
+                                c.clone()
+                            } else {
+                                let c = canonical_cwd(&raw_cwd);
+                                cwd_cache.insert(raw_cwd, c.clone());
+                                c
+                            };
+                            let mut proj = project_session(sess, kind, "active");
+                            proj.cwd = canon_c;
+                            items.push((source_id, raw_id, proj));
+                        }
+                        out_ref.lock()[i] = Some(items);
+                    }
+                });
+            }
+        });
+
+        if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        for slot in slots {
+            let items = slot?;
+            for (source_id, raw_id, sess_in) in items {
+                if !seen_session_ids.insert(raw_id) {
+                    return None;
+                }
+                projected.push((source_id, sess_in));
+            }
+        }
+    }
+
+    projected.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(projected.into_iter().map(|(_, s)| s).collect())
 }
 
 pub(crate) fn project_export(result: ReadResult) -> Result<Vec<SessionInput>, IndexError> {

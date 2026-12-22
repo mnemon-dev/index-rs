@@ -4,16 +4,19 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::formats::{claw_file, claw_format, format_by_id, go_ext, to_slash, Format};
+use crate::formats::{
+    claw_file, claw_format, format_ref_by_id, go_ext, to_slash, to_slash_cow, Format,
+};
 use crate::generations::{input_rank, select_dsh_generations};
 use crate::lines::LineReader;
 use crate::native_paths::folder_at;
 use crate::rollout_lineage::RolloutIndex;
 use crate::session::{digest, harvest_metadata, Transcript};
 use crate::{
-    last_complete_line_offset, tail_anchor_digest, Diagnostic, Inventory, OffsetReadResult,
-    ReadOptions, ReadResult, RolloutSet, Session,
+    last_complete_line_offset, Diagnostic, Inventory, OffsetReadResult, ReadOptions, ReadResult,
+    RolloutSet, Session,
 };
 
 pub(crate) const MAX_RECORD_BYTES: usize = 64 << 20;
@@ -43,6 +46,11 @@ pub(crate) struct Scan {
     pub cur_offset: i64,
     pub cur_len: usize,
     pub cur_line: usize,
+    cached_artifact_path: String,
+    cached_artifact_member: String,
+    cached_artifact: String,
+    cached_stream_id: String,
+    cached_stream_idx: Option<usize>,
 }
 
 impl Scan {
@@ -65,40 +73,68 @@ impl Scan {
             cur_offset: 0,
             cur_len: 0,
             cur_line: 0,
+            cached_artifact_path: String::new(),
+            cached_artifact_member: String::new(),
+            cached_artifact: String::new(),
+            cached_stream_id: String::new(),
+            cached_stream_idx: None,
         }
     }
 
     pub fn stream_idx(&mut self, id: &str) -> usize {
-        let mut artifact = to_slash(&self.path);
-        if !self.member.is_empty() {
-            artifact.push_str("!/");
-            artifact.push_str(&self.member);
+        if self.cached_artifact_path != self.path || self.cached_artifact_member != self.member {
+            self.cached_artifact_path.clear();
+            self.cached_artifact_path.push_str(&self.path);
+            self.cached_artifact_member.clear();
+            self.cached_artifact_member.push_str(&self.member);
+            self.cached_artifact = to_slash(&self.path);
+            if !self.member.is_empty() {
+                self.cached_artifact.push_str("!/");
+                self.cached_artifact.push_str(&self.member);
+            }
+            self.cached_stream_idx = None;
         }
-        let eff_id = if id.is_empty() {
-            format!("file-{}", digest(&artifact))
+        if let Some(cached_idx) = self.cached_stream_idx {
+            if self.cached_stream_id == id {
+                return cached_idx;
+            }
+        }
+        let empty_eff: String;
+        let eff_id: &str = if id.is_empty() {
+            empty_eff = format!("file-{}", digest(&self.cached_artifact));
+            empty_eff.as_str()
         } else {
-            id.to_string()
+            id
         };
-        let idx = if let Some(&existing) = self.stream_map.get(&eff_id) {
+        let idx = if let Some(&existing) = self.stream_map.get(eff_id) {
             existing
         } else {
             let idx = self.transcripts.len();
+            let owned_id = eff_id.to_string();
             self.transcripts
-                .push(Transcript::new(eff_id.clone(), self.inventory));
-            self.stream_map.insert(eff_id, idx);
+                .push(Transcript::new(owned_id.clone(), self.inventory));
+            self.stream_map.insert(owned_id, idx);
             idx
         };
         let reset_open_turn = claw_format(&self.format.id)
             || self.format.family == "rollout"
             || self.format.id == "claude";
         let t = &mut self.transcripts[idx];
-        if t.last_artifact != artifact && !t.last_artifact.is_empty() && reset_open_turn {
-            t.pending.clear();
-            t.explicit = false;
-            t.seq = 0;
+        if t.last_artifact != self.cached_artifact {
+            if !t.last_artifact.is_empty() && reset_open_turn {
+                t.pending.clear();
+                t.explicit = false;
+                t.seq = 0;
+            }
+            t.last_artifact.clear();
+            t.last_artifact.push_str(&self.cached_artifact);
+            if !t.artifacts.contains(&self.cached_artifact) {
+                t.artifacts.insert(self.cached_artifact.clone());
+            }
         }
-        t.last_artifact = artifact.clone();
-        t.artifacts.insert(artifact);
+        self.cached_stream_id.clear();
+        self.cached_stream_id.push_str(id);
+        self.cached_stream_idx = Some(idx);
         idx
     }
 
@@ -199,7 +235,7 @@ impl Scan {
         };
         let mut n = base_line;
         let mut offset = base_offset;
-        let mut line_bytes = Vec::new();
+        let mut line_bytes = Vec::with_capacity(4096);
         loop {
             line_bytes.clear();
             let read_len = read_line_bounded(&mut br, &mut line_bytes, MAX_RECORD_BYTES)?;
@@ -215,6 +251,20 @@ impl Scan {
             if trimmed.is_empty() {
                 continue;
             }
+            self.cur_offset = line_offset;
+            self.cur_len = line_len;
+            self.cur_line = n;
+            if let Some(t_idx) = state.t_idx {
+                let t = self.tr_mut(t_idx);
+                t.cur_byte_offset = line_offset;
+                t.cur_byte_len = line_len;
+                t.cur_line_no = n;
+            }
+            match state.try_accept_fast_line(self, trimmed) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => anyhow::bail!("line {}: {}", n, err),
+            }
             let v = match decode_bytes(trimmed) {
                 Ok(val) => val,
                 Err(_) => {
@@ -228,15 +278,6 @@ impl Scan {
             };
             if !v.is_object() {
                 anyhow::bail!("expected object at line {}", n);
-            }
-            self.cur_offset = line_offset;
-            self.cur_len = line_len;
-            self.cur_line = n;
-            if let Some(t_idx) = state.t_idx {
-                let t = self.tr_mut(t_idx);
-                t.cur_byte_offset = line_offset;
-                t.cur_byte_len = line_len;
-                t.cur_line_no = n;
             }
             if let Err(err) = state.accept(self, &v) {
                 anyhow::bail!("line {}: {}", n, err);
@@ -364,10 +405,20 @@ pub(crate) fn decode_str(s: &str) -> anyhow::Result<Value> {
 /// Replaces unpaired UTF-16 surrogate escapes (`\uD800..\uDFFF`) inside JSON string literals
 /// with `\ufffd`, matching Go's `encoding/json` decoder while preserving valid surrogate pairs.
 fn sanitize_lone_json_surrogates(s: &str) -> Option<String> {
-    if !s.contains("\\u") && !s.contains("\\U") {
+    let bytes = s.as_bytes();
+    let mut has_u_escape = false;
+    let mut search = 0usize;
+    while let Some(rel) = bytes[search..].iter().position(|&b| b == b'\\') {
+        let pos = search + rel;
+        if pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'u' | b'U') {
+            has_u_escape = true;
+            break;
+        }
+        search = pos + 1;
+    }
+    if !has_u_escape {
         return None;
     }
-    let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut in_string = false;
     let mut changed = false;
@@ -483,7 +534,7 @@ where
     F: FnMut(&Value) -> anyhow::Result<()>,
 {
     let mut br = BufReader::with_capacity(65536, r);
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(4096);
     loop {
         line.clear();
         let n = read_line_bounded(&mut br, &mut line, MAX_RECORD_BYTES)?;
@@ -580,7 +631,7 @@ fn walk_dir_sorted(
             continue;
         }
         let p_str = p.to_string_lossy().into_owned();
-        if (root_is_dir && !format.matches(&to_slash(&p_str))) || seen.contains(&p_str) {
+        if (root_is_dir && !format.matches(&to_slash_cow(&p_str))) || seen.contains(&p_str) {
             continue;
         }
         seen.insert(p_str.clone());
@@ -598,7 +649,7 @@ pub(crate) fn scan_inputs<P: AsRef<Path>>(
     inventory: bool,
     selected_rollouts: Option<&RolloutSet>,
 ) -> anyhow::Result<Scan> {
-    let Some(f) = format_by_id(format) else {
+    let Some(f) = format_ref_by_id(format) else {
         anyhow::bail!("unknown session format {:?}", format);
     };
     if targets.is_empty() {
@@ -757,7 +808,7 @@ pub(crate) fn read_paths_with_options_impl<P: AsRef<Path>>(
     let mut sessions: Vec<Session> = Vec::new();
     for t in &mut s.transcripts {
         if t.represented() {
-            sessions.push(t.to_session(format, &last_path, opts));
+            sessions.push(t.drain_to_session(format, &last_path, opts));
         }
     }
     sessions.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -817,6 +868,31 @@ pub(crate) fn inspect_impl<P: AsRef<Path>>(
     })
 }
 
+fn tail_anchor_digest_bytes(buf: &[u8]) -> String {
+    let sum = Sha256::digest(buf);
+    hex::encode(&sum[..16])
+}
+
+fn tail_anchor_digest_fh(fh: &mut File, offset: i64) -> anyhow::Result<String> {
+    if offset <= 0 {
+        return Ok(String::new());
+    }
+    let start = (offset - 512).max(0);
+    fh.seek(SeekFrom::Start(start as u64))?;
+    let mut buf = [0u8; 512];
+    let want = (offset - start) as usize;
+    let mut n = 0usize;
+    while n < want {
+        match fh.read(&mut buf[n..want]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(tail_anchor_digest_bytes(&buf[..n]))
+}
+
 pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
     format: &str,
     path_ref: P,
@@ -824,14 +900,13 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
     prev_lines: usize,
     opts: &ReadOptions,
 ) -> anyhow::Result<OffsetReadResult> {
-    let Some(f) = format_by_id(format) else {
+    let Some(f) = format_ref_by_id(format) else {
         anyhow::bail!("unknown session format {:?}", format);
     };
     let path = path_ref.as_ref();
     let path_str = path.to_string_lossy().into_owned();
     let info = fs::metadata(path)?;
     let size = info.len() as i64;
-    let mut tail_digest = tail_anchor_digest(path, size).unwrap_or_default();
     let ext = go_ext(&path_str).to_ascii_lowercase();
     let mut is_plain_lines = ext == ".jsonl" || ext == ".ndjson";
     if claw_format(format) {
@@ -843,6 +918,9 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
 
     let can_tail = is_plain_lines && start_offset > 0 && start_offset <= size;
     if can_tail && start_offset == size {
+        let tail_digest = File::open(path)
+            .and_then(|mut fh| tail_anchor_digest_fh(&mut fh, size).map_err(|e| std::io::Error::other(e)))
+            .unwrap_or_default();
         return Ok(OffsetReadResult {
             result: ReadResult {
                 diagnostics: Vec::new(),
@@ -862,14 +940,14 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
             if delta_len > 0 && (delta_len as usize) <= MAX_SNAPSHOT_BYTES {
                 if fh.seek(SeekFrom::Start(start_offset as u64)).is_ok() {
                     let mut delta_bytes = Vec::with_capacity(delta_len as usize);
-                    if fh
+                    if (&mut fh)
                         .take(delta_len as u64)
                         .read_to_end(&mut delta_bytes)
                         .is_ok()
                     {
                         let Some(last_nl) = delta_bytes.iter().rposition(|&b| b == b'\n') else {
                             let prev_digest =
-                                tail_anchor_digest(path, start_offset).unwrap_or_default();
+                                tail_anchor_digest_fh(&mut fh, start_offset).unwrap_or_default();
                             return Ok(OffsetReadResult {
                                 result: ReadResult {
                                     diagnostics: Vec::new(),
@@ -885,18 +963,18 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
                         let complete_delta = &delta_bytes[..=last_nl];
                         let safe_end_offset = start_offset + complete_delta.len() as i64;
                         if !delta_requires_full_reparse(format, complete_delta) {
-                            let mut sc = Scan::new(f, false);
+                            let mut sc = Scan::new(f.clone(), false);
                             sc.path = path_str.clone();
                             sc.files = 1;
                             sc.prepare_inputs(opts.selected_rollouts.as_ref());
-                            let seeded_lr = seed_header(&mut sc, path);
+                            let seeded_lr = seed_header_fh(&mut sc, &mut fh);
                             let mut cursor = Cursor::new(complete_delta);
                             if sc
                                 .lines_from_offset(&mut cursor, start_offset, prev_lines, seeded_lr)
                                 .is_ok()
                             {
                                 if sc.pending_only() {
-                                    let anchor = tail_anchor_digest(path, start_offset)?;
+                                    let anchor = tail_anchor_digest_fh(&mut fh, start_offset)?;
                                     return Ok(OffsetReadResult {
                                         result: ReadResult {
                                             diagnostics: Vec::new(),
@@ -917,7 +995,7 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
                                         break;
                                     }
                                     if t.represented() {
-                                        let sess = t.to_session(format, &path_str, opts);
+                                        let sess = t.drain_to_session(format, &path_str, opts);
                                         if opts.final_replies_only
                                             && sess
                                                 .records
@@ -939,8 +1017,14 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
                                 }
                                 if !has_pending_or_synthetic {
                                     sessions.sort_by(|a, b| a.source_id.cmp(&b.source_id));
-                                    let safe_digest = tail_anchor_digest(path, safe_end_offset)
-                                        .unwrap_or_default();
+                                    let safe_digest = if complete_delta.len() >= 512 {
+                                        tail_anchor_digest_bytes(
+                                            &complete_delta[complete_delta.len() - 512..],
+                                        )
+                                    } else {
+                                        tail_anchor_digest_fh(&mut fh, safe_end_offset)
+                                            .unwrap_or_default()
+                                    };
                                     let nl_count =
                                         complete_delta.iter().filter(|&&b| b == b'\n').count();
                                     return Ok(OffsetReadResult {
@@ -966,13 +1050,18 @@ pub(crate) fn read_from_offset_impl<P: AsRef<Path>>(
     let res = read_paths_with_options_impl(format, &[path], opts)?;
     let mut safe_offset = size;
     let mut line_count = prev_lines;
+    let mut tail_digest = String::new();
     if is_plain_lines {
         safe_offset = last_complete_line_offset(path, size);
         if res.sessions.iter().any(|s| s.pending > 0) {
             safe_offset = 0;
         }
         line_count = count_file_lines_up_to(path, safe_offset);
-        tail_digest = tail_anchor_digest(path, safe_offset).unwrap_or_default();
+        if let Ok(mut fh) = File::open(path) {
+            tail_digest = tail_anchor_digest_fh(&mut fh, safe_offset).unwrap_or_default();
+        }
+    } else if let Ok(mut fh) = File::open(path) {
+        tail_digest = tail_anchor_digest_fh(&mut fh, size).unwrap_or_default();
     }
     Ok(OffsetReadResult {
         result: res,
@@ -1004,23 +1093,7 @@ fn count_file_lines_up_to(path: &Path, limit: i64) -> usize {
 }
 
 fn delta_requires_full_reparse(format: &str, delta: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"\"surfaceOp\"",
-        b"\"session_rolled_back\"",
-        b"\"UserMessagesDroppedFromHistory\"",
-        b"\"UserMessagesFailedInHistory\"",
-        b"\"type\":\"leaf\"",
-        b"\"type\": \"leaf\"",
-        b"\"parentUuid\"",
-        b"\"parentId\"",
-        b"\"parent_id\"",
-    ];
-    for marker in MARKERS {
-        if delta.windows(marker.len()).any(|w| w == *marker) {
-            return true;
-        }
-    }
-    matches!(
+    if matches!(
         format,
         "deepseek-harness"
             | "vscode-copilot"
@@ -1030,13 +1103,56 @@ fn delta_requires_full_reparse(format: &str, delta: &[u8]) -> bool {
             | "pi"
             | "omp"
             | "omo"
-    )
+    ) {
+        return true;
+    }
+    let mut i = 0usize;
+    while let Some(rel) = delta[i..].iter().position(|&b| b == b'"') {
+        let pos = i + rel;
+        let rem = &delta[pos..];
+        if rem.len() >= 10 {
+            match rem[1] {
+                b's' => {
+                    if rem.starts_with(b"\"surfaceOp\"")
+                        || rem.starts_with(b"\"session_rolled_back\"")
+                    {
+                        return true;
+                    }
+                }
+                b'U' => {
+                    if rem.starts_with(b"\"UserMessagesDroppedFromHistory\"")
+                        || rem.starts_with(b"\"UserMessagesFailedInHistory\"")
+                    {
+                        return true;
+                    }
+                }
+                b't' => {
+                    if rem.starts_with(b"\"type\":\"leaf\"")
+                        || rem.starts_with(b"\"type\": \"leaf\"")
+                    {
+                        return true;
+                    }
+                }
+                b'p' => {
+                    if rem.starts_with(b"\"parentUuid\"")
+                        || rem.starts_with(b"\"parentId\"")
+                        || rem.starts_with(b"\"parent_id\"")
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = pos + 1;
+    }
+    false
 }
 
-fn seed_header(sc: &mut Scan, path: &Path) -> Option<LineReader> {
-    let fh = File::open(path).ok()?;
-    let mut br = BufReader::with_capacity(32768, fh);
-    let mut line = Vec::new();
+fn seed_header_fh(sc: &mut Scan, fh: &mut File) -> Option<LineReader> {
+    fh.seek(SeekFrom::Start(0)).ok()?;
+    let mut br = BufReader::with_capacity(8192, fh);
+    let mut line = Vec::with_capacity(1024);
     let n = read_line_bounded(&mut br, &mut line, 1 << 20).ok()?;
     if n == 0 {
         return None;

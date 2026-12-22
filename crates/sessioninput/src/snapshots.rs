@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::envelopes::{tag_body, user_request};
+use crate::envelopes::{tag_body, user_request_cow};
 use crate::formats::{
     go_ext, grok_session_name_re, hex32_name_re, plain_name, safe_base, valid_cline_id,
 };
@@ -16,7 +16,7 @@ use crate::read_engine::{
 };
 use crate::session::{
     bool_at, digest, emit, event_time, field, hidden, list, list_opt, role_of, sha256_text, stamp,
-    str_at, string_value, val_at, visible,
+    str_at, str_cow, string_value, val_at, visible, visible_cow,
 };
 use crate::Diagnostic;
 
@@ -171,20 +171,21 @@ impl Scan {
                 };
                 let t = self.tr_mut(t_idx);
                 for row in rows {
-                    let role = str_at(row, &["role", "type"]);
+                    let role = str_cow(row, &["role", "type"]);
                     let content = val_at(row, &["content", "parts"]);
-                    if f_id == "cline" && role == "user" {
-                        let extracted = Value::String(tag_body(&visible(content), "user_input"));
+                    if f_id == "cline" && role.as_ref() == "user" {
+                        let vis = visible_cow(content);
+                        let extracted = Value::String(tag_body(&vis, "user_input").into_owned());
                         emit(
                             t,
                             row,
                             row,
                             &role,
-                            &str_at(row, &["id", "uuid"]),
+                            &str_cow(row, &["id", "uuid"]),
                             Some(&extracted),
                         );
                     } else {
-                        emit(t, row, row, &role, &str_at(row, &["id", "uuid"]), content);
+                        emit(t, row, row, &role, &str_cow(row, &["id", "uuid"]), content);
                     }
                 }
             }
@@ -281,10 +282,11 @@ impl Scan {
                         Some(other) => other,
                         None => &Value::Null,
                     };
-                    let role = str_at(inner, &["role"]);
+                    let role = str_cow(inner, &["role"]);
                     let content = field(inner, "content");
-                    if role == "user" {
-                        let extracted = Value::String(tag_body(&visible(content), "user_query"));
+                    if role.as_ref() == "user" {
+                        let vis = visible_cow(content);
+                        let extracted = Value::String(tag_body(&vis, "user_query").into_owned());
                         emit(self.tr_mut(t_idx), &outer, inner, &role, &mid, Some(&extracted));
                     } else {
                         emit(self.tr_mut(t_idx), &outer, inner, &role, &mid, content);
@@ -342,14 +344,14 @@ impl Scan {
                     }
                     match str_at(m, &["type"]).as_str() {
                         "CORTEX_STEP_TYPE_USER_INPUT" => {
-                            let mut body = str_at(
+                            let mut body = str_cow(
                                 m,
                                 &["userInput.userResponse", "userInput.query"],
                             );
                             if body.is_empty() {
-                                body = visible(field(m, "userInput.items"));
+                                body = visible_cow(field(m, "userInput.items"));
                             }
-                            t.say(&sid, "user", &user_request(&body), &at);
+                            t.say(&sid, "user", &user_request_cow(&body), &at);
                         }
                         "CORTEX_STEP_TYPE_PLANNER_RESPONSE" => {
                             let is_final = list_opt(field(m, "plannerResponse.toolCalls")).is_empty();
@@ -778,6 +780,7 @@ impl Scan {
                 entries.extend_from_slice(arr);
             }
         }
+        let mut vibe_state = VibeHistory::from_entries(entries);
         let journal = str_at(&manifest, &["recovery_journal_segment.path"]);
         if !journal.is_empty() {
             if !vibe_journal_name_re().is_match(&journal) {
@@ -819,26 +822,28 @@ impl Scan {
                 if hash.len() != 64
                     || count != 1
                     || sha256_text(&stripped) != hash
-                    || str_at(&entry, &["previous_record_sha256"]) != previous
-                    || str_at(&entry, &["sequence"]) != seq.to_string()
-                    || str_at(&entry, &["recovery_journal_record_version"]) != "1"
+                    || str_cow(&entry, &["previous_record_sha256"]).as_ref() != previous
+                    || str_cow(&entry, &["sequence"]).as_ref() != seq.to_string()
+                    || str_cow(&entry, &["recovery_journal_record_version"]).as_ref() != "1"
                 {
                     anyhow::bail!("invalid Vibe journal chain at {}", seq);
                 }
-                entries = apply_vibe_entry(self.tr_mut(t_idx), entries, &entry)?;
+                vibe_state.apply_entry(self.tr_mut(t_idx), &entry)?;
                 previous = hash;
                 seq += 1;
                 rem = tail;
             }
         }
+        let entries = vibe_state.entries;
         {
             let t = self.tr_mut(t_idx);
             for e in &entries {
-                if str_at(e, &["type"]) != "message" {
+                if str_cow(e, &["type"]).as_ref() != "message" {
                     continue;
                 }
                 let mut content = field(e, "content");
-                if str_at(e, &["role"]) == "user" {
+                let role = str_cow(e, &["role"]);
+                if role.as_ref() == "user" {
                     let mut display = field(e, "userDisplayContent");
                     if display.is_none_or(|d| d.is_null()) {
                         for p in list_opt(content) {
@@ -860,7 +865,7 @@ impl Scan {
                         }
                     }
                 }
-                emit(t, e, e, &str_at(e, &["role"]), &str_at(e, &["id"]), content);
+                emit(t, e, e, &role, &str_cow(e, &["id"]), content);
             }
         }
         let at_end = json_file(&path_buf)?;
@@ -899,54 +904,105 @@ fn count_and_remove_first(haystack: &[u8], needle: &[u8]) -> (usize, Vec<u8>) {
     }
 }
 
-fn apply_vibe_entry(
-    t: &mut crate::session::Transcript,
-    mut entries: Vec<Value>,
-    record: &Value,
-) -> anyhow::Result<Vec<Value>> {
-    let retire = |t: &mut crate::session::Transcript, e: &Value| {
-        if str_at(e, &["type"]) == "message" {
-            t.retract(&str_at(e, &["id"]), role_of(&str_at(e, &["role"])));
+struct VibeHistory {
+    entries: Vec<Value>,
+    first_idx: HashMap<String, usize>,
+    index_valid: bool,
+}
+
+impl VibeHistory {
+    fn from_entries(entries: Vec<Value>) -> Self {
+        Self {
+            entries,
+            first_idx: HashMap::new(),
+            index_valid: false,
         }
-    };
-    match str_at(record, &["type"]).as_str() {
-        "projection_advanced" => {
-            for old in &entries {
-                retire(t, old);
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index_valid {
+            return;
+        }
+        self.first_idx.clear();
+        self.first_idx.reserve(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate() {
+            let id = str_cow(e, &["id"]);
+            if !self.first_idx.contains_key(id.as_ref()) {
+                self.first_idx.insert(id.into_owned(), i);
             }
-            entries = list_opt(field(record, "payload.snapshot.history.entries")).to_vec();
         }
-        "projection_delta" | "session_relocated" => {
-            for op in list_opt(field(record, "payload.delta")) {
-                let op_kind = str_at(op, &["op"]);
-                match op_kind.as_str() {
-                    "append_entry" => {
-                        entries.push(field(op, "entry").cloned().unwrap_or(Value::Null));
-                    }
-                    "remove_entry" | "replace_entry" => {
-                        let id = str_at(op, &["id"]);
-                        let Some(i) = entries.iter().position(|e| str_at(e, &["id"]) == id) else {
-                            anyhow::bail!("missing Vibe projection entry {}", id);
-                        };
-                        retire(t, &entries[i]);
-                        if op_kind == "remove_entry" {
-                            entries.remove(i);
-                        } else {
-                            entries[i] = field(op, "entry").cloned().unwrap_or(Value::Null);
+        self.index_valid = true;
+    }
+
+    fn find_first(&mut self, id: &str) -> Option<usize> {
+        self.ensure_index();
+        self.first_idx.get(id).copied()
+    }
+
+    fn apply_entry(
+        &mut self,
+        t: &mut crate::session::Transcript,
+        record: &Value,
+    ) -> anyhow::Result<()> {
+        let retire = |t: &mut crate::session::Transcript, e: &Value| {
+            if str_cow(e, &["type"]).as_ref() == "message" {
+                t.retract(&str_cow(e, &["id"]), role_of(&str_cow(e, &["role"])));
+            }
+        };
+        match str_cow(record, &["type"]).as_ref() {
+            "projection_advanced" => {
+                for old in &self.entries {
+                    retire(t, old);
+                }
+                self.entries = list_opt(field(record, "payload.snapshot.history.entries")).to_vec();
+                self.index_valid = false;
+            }
+            "projection_delta" | "session_relocated" => {
+                for op in list_opt(field(record, "payload.delta")) {
+                    let op_kind = str_cow(op, &["op"]);
+                    match op_kind.as_ref() {
+                        "append_entry" => {
+                            let val = field(op, "entry").cloned().unwrap_or(Value::Null);
+                            if self.index_valid {
+                                let new_id = str_cow(&val, &["id"]);
+                                let idx = self.entries.len();
+                                if !self.first_idx.contains_key(new_id.as_ref()) {
+                                    self.first_idx.insert(new_id.into_owned(), idx);
+                                }
+                            }
+                            self.entries.push(val);
                         }
-                    }
-                    "set_history_entries" => {
-                        for old in &entries {
-                            retire(t, old);
+                        "remove_entry" | "replace_entry" => {
+                            let id = str_cow(op, &["id"]);
+                            let Some(i) = self.find_first(&id) else {
+                                anyhow::bail!("missing Vibe projection entry {}", id);
+                            };
+                            retire(t, &self.entries[i]);
+                            if op_kind.as_ref() == "remove_entry" {
+                                self.entries.remove(i);
+                                self.index_valid = false;
+                            } else {
+                                let new_val = field(op, "entry").cloned().unwrap_or(Value::Null);
+                                if self.index_valid && str_cow(&new_val, &["id"]).as_ref() != id.as_ref() {
+                                    self.index_valid = false;
+                                }
+                                self.entries[i] = new_val;
+                            }
                         }
-                        entries = list_opt(field(op, "entries")).to_vec();
+                        "set_history_entries" => {
+                            for old in &self.entries {
+                                retire(t, old);
+                            }
+                            self.entries = list_opt(field(op, "entries")).to_vec();
+                            self.index_valid = false;
+                        }
+                        "set_envelope" => {}
+                        other => anyhow::bail!("unsupported Vibe delta operation {:?}", other),
                     }
-                    "set_envelope" => {}
-                    other => anyhow::bail!("unsupported Vibe delta operation {:?}", other),
                 }
             }
+            _ => {}
         }
-        _ => {}
+        Ok(())
     }
-    Ok(entries)
 }

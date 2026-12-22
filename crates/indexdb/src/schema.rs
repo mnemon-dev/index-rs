@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::sqlguard::{
-    canonical_cwd, db_schema_has_table, query_scope_watermark_and_count, scope_where_sql, Scope,
+    canonical_cwd, db_schema_has_table, query_scope_watermark_and_count, Scope,
 };
 use crate::v3_unified::{derive_workspace_key, DDL_SCHEMA_V3_ADDON};
 use crate::{
@@ -25,6 +25,26 @@ use crate::{
 pub const SCHEMA_VERSION: i32 = 3;
 pub(crate) const FTS_MERGE_THRESHOLD: i64 = 5000;
 pub const DEFAULT_BUSY_TIMEOUT_MS: i32 = 5000;
+
+pub(crate) const LOAD_CHECKPOINTS_SQL: &str = "WITH
+    missing_time_fids(fid) AS MATERIALIZED (
+        SELECT DISTINCT source_file_id FROM idx_messages WHERE created_at='' AND source_file_id IS NOT NULL
+    ),
+    empty_fork_fids(fid) AS MATERIALIZED (
+        SELECT DISTINCT primary_file_id FROM idx_sessions
+        WHERE agent='codex' AND parent_relation IN ('fork','continuation')
+          AND message_count=0 AND status IN ('active','archived') AND primary_file_id IS NOT NULL
+    ),
+    legacy_reply_fids(fid) AS MATERIALIZED (
+        SELECT DISTINCT source_file_id FROM idx_messages
+        WHERE EXISTS(SELECT 1 FROM idx_files WHERE device_id='local' AND parser_version<3)
+          AND role='assistant' AND source_file_id IS NOT NULL
+    )
+SELECT file_id,agent,path,format_kind,inode,size_bytes,mtime_ns,byte_offset,line_count,tail_anchor_digest,sqlite_watermark,parser_version,lifecycle_state,last_error,
+    device_id='local' AND file_id IN (SELECT fid FROM missing_time_fids),
+    device_id='local' AND agent='codex' AND parser_version<2 AND file_id IN (SELECT fid FROM empty_fork_fids),
+    device_id='local' AND parser_version<3 AND file_id IN (SELECT fid FROM legacy_reply_fids)
+FROM idx_files";
 
 pub(crate) const CHECKPOINT_COLS: &str = "file_id,agent,path,format_kind,inode,size_bytes,mtime_ns,byte_offset,line_count,tail_anchor_digest,sqlite_watermark,parser_version,lifecycle_state,last_error,
 		device_id='local' AND EXISTS(SELECT 1 FROM idx_messages WHERE source_file_id=idx_files.file_id AND created_at=''),
@@ -72,15 +92,53 @@ pub fn extract_cjk_bigrams(s: &str) -> String {
         return String::new();
     }
     let mut sb = String::new();
-    let mut seen: Option<HashSet<u64>> = None;
+    let mut stack_seen = [0u32; 64];
+    let mut stack_len = 0usize;
+    let mut heap_seen: Option<HashSet<u64>> = None;
     let mut prev: char = '\0';
     for r in s.chars() {
         if is_han(r) {
             if prev != '\0' {
-                let key = ((prev as u64) << 32) | (r as u64);
-                let set = seen.get_or_insert_with(|| HashSet::with_capacity(32));
-                if set.insert(key) {
-                    if !sb.is_empty() {
+                let inserted = if heap_seen.is_none()
+                    && (prev as u32) <= 0xFFFF
+                    && (r as u32) <= 0xFFFF
+                {
+                    let packed = ((prev as u32) << 16) | (r as u32);
+                    if stack_seen[..stack_len].contains(&packed) {
+                        false
+                    } else if stack_len < stack_seen.len() {
+                        stack_seen[stack_len] = packed;
+                        stack_len += 1;
+                        true
+                    } else {
+                        let mut set = HashSet::with_capacity(128);
+                        for &p in &stack_seen {
+                            let hi = (p >> 16) as u64;
+                            let lo = (p & 0xFFFF) as u64;
+                            set.insert((hi << 32) | lo);
+                        }
+                        let key = ((prev as u64) << 32) | (r as u64);
+                        let ok = set.insert(key);
+                        heap_seen = Some(set);
+                        ok
+                    }
+                } else {
+                    let set = heap_seen.get_or_insert_with(|| {
+                        let mut hs = HashSet::with_capacity(64);
+                        for &p in &stack_seen[..stack_len] {
+                            let hi = (p >> 16) as u64;
+                            let lo = (p & 0xFFFF) as u64;
+                            hs.insert((hi << 32) | lo);
+                        }
+                        hs
+                    });
+                    let key = ((prev as u64) << 32) | (r as u64);
+                    set.insert(key)
+                };
+                if inserted {
+                    if sb.is_empty() {
+                        sb.reserve(s.len().min(256));
+                    } else {
                         sb.push(' ');
                     }
                     sb.push(prev);
@@ -104,8 +162,10 @@ pub fn register_sqlite_functions(conn: &Connection) -> Result<(), IndexError> {
             let raw = ctx.get_raw(0);
             let out = match raw {
                 ValueRef::Null => String::new(),
-                ValueRef::Text(b) => extract_cjk_bigrams(&String::from_utf8_lossy(b)),
-                ValueRef::Blob(b) => extract_cjk_bigrams(&String::from_utf8_lossy(b)),
+                ValueRef::Text(b) | ValueRef::Blob(b) => match std::str::from_utf8(b) {
+                    Ok(s) => extract_cjk_bigrams(s),
+                    Err(_) => extract_cjk_bigrams(&String::from_utf8_lossy(b)),
+                },
                 ValueRef::Integer(i) => extract_cjk_bigrams(&i.to_string()),
                 ValueRef::Real(f) => extract_cjk_bigrams(&f.to_string()),
             };
@@ -137,15 +197,19 @@ pub(crate) fn open_ro_uri_conn(uri_or_path: &str, use_uri: bool) -> Result<Conne
     Ok(conn)
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedDocText {
+    pub text: std::sync::Arc<String>,
+    pub line_starts: std::sync::Arc<Vec<usize>>,
+}
+
 pub(crate) struct CachedDocLines {
     pub inode: i64,
     pub size: i64,
     pub mtime_ns: i64,
     pub byte_len: usize,
-    pub lines: ArcVecLines,
+    pub doc: CachedDocText,
 }
-
-pub(crate) type ArcVecLines = std::sync::Arc<Vec<String>>;
 
 pub(crate) struct CachedReadFile {
     pub inode: i64,
@@ -630,6 +694,67 @@ pub(crate) fn db_table_has_column(
     false
 }
 
+fn is_v3_fully_migrated(conn: &Connection) -> bool {
+    let obj_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view','trigger') AND name IN ('idx_meta','idx_files','idx_sessions','idx_messages','idx_messages_fts','idx_messages_trigram','idx_messages_cjk','idx_docs','idx_doc_sections','idx_doc_sections_fts','idx_doc_sections_trigram','idx_doc_sections_cjk','idx_route_stores','idx_route_catalog','idx_messages_ai','idx_messages_cjk_ai','idx_doc_sections_ai','idx_doc_sections_cjk_ai')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if obj_cnt < 18 {
+        return false;
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT key, value FROM idx_meta WHERE key IN ('schema_version','index_generation','global_index_seq','inserted_since_merge','noise_cleanup_v1','cjk_bigram_v1')",
+    ) else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    let mut saw_ver = false;
+    let mut saw_gen = false;
+    let mut saw_seq = false;
+    let mut saw_merge = false;
+    let mut saw_noise = false;
+    let mut saw_cjk = false;
+    while let Ok(Some(r)) = rows.next() {
+        let Ok(k) = r.get::<_, String>(0) else {
+            return false;
+        };
+        let Ok(v) = r.get::<_, String>(1) else {
+            return false;
+        };
+        match k.as_str() {
+            "schema_version" => {
+                if v.trim() != "3" {
+                    return false;
+                }
+                saw_ver = true;
+            }
+            "index_generation" => {
+                if v.trim().is_empty() {
+                    return false;
+                }
+                saw_gen = true;
+            }
+            "global_index_seq" => saw_seq = true,
+            "inserted_since_merge" => saw_merge = true,
+            "noise_cleanup_v1" => saw_noise = v == "1",
+            "cjk_bigram_v1" => saw_cjk = v == "1",
+            _ => {}
+        }
+    }
+    if !(saw_ver && saw_gen && saw_seq && saw_merge && saw_noise && saw_cjk) {
+        return false;
+    }
+    db_table_has_column(conn, "", "idx_sessions", "workspace_key")
+        && db_table_has_column(conn, "", "idx_files", "workspace_key")
+        && db_table_has_column(conn, "", "idx_docs", "mime")
+        && db_table_has_column(conn, "", "idx_doc_sections", "meta_json")
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self, IndexError> {
         let path = resolve_store_path(path)?;
@@ -655,12 +780,20 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| IndexError::msg(format!("open index db: {e}")))?;
+        conn.set_prepared_statement_cache_capacity(128);
         register_sqlite_functions(&conn)?;
         conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS as u64))?;
         let pragmas = format!(
             "PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}; PRAGMA page_size=16384; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608; PRAGMA wal_autocheckpoint=1000; PRAGMA cache_size=-2000; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;"
         );
         conn.execute_batch(&pragmas)?;
+        if !remove_stale_wal && is_v3_fully_migrated(&conn) {
+            return Ok(Self {
+                db: Mutex::new(conn),
+                path,
+                mu: Mutex::new(StoreCache::default()),
+            });
+        }
         conn.execute_batch(DDL_SCHEMA_V2)?;
         let store = Self {
             db: Mutex::new(conn),
@@ -677,6 +810,7 @@ impl Store {
         fs::metadata(&path).map_err(|e| IndexError::msg(format!("open index db ro: {e}")))?;
         let conn = open_ro_uri_conn(&path, false)
             .map_err(|e| IndexError::msg(format!("open index db ro: {e}")))?;
+        conn.set_prepared_statement_cache_capacity(64);
         let _ = conn.execute_batch(&format!(
             "PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}; PRAGMA query_only=ON; PRAGMA cache_size=-2000;"
         ));
@@ -949,7 +1083,8 @@ impl Store {
     pub fn load_file_checkpoints(&self) -> Result<HashMap<String, FileCheckpoint>, IndexError> {
         let conn = self.db.lock();
         let dv: i64 = conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut st| st.query_row([], |r| r.get(0)))
             .unwrap_or(0);
         {
             let cache = self.mu.lock();
@@ -957,8 +1092,7 @@ impl Store {
                 return Ok(cache.cp_cache.clone());
             }
         }
-        let sql = format!("SELECT {CHECKPOINT_COLS} FROM idx_files");
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(LOAD_CHECKPOINTS_SQL)?;
         let rows = stmt.query_map([], scan_file_checkpoint_row)?;
         let mut out = HashMap::with_capacity(256);
         for item in rows {
@@ -975,70 +1109,104 @@ impl Store {
     }
 
     pub fn commit_file_batch(&self, batch: FileBatch) -> Result<CommitStats, IndexError> {
+        let (stats, _) = self.commit_file_batches(vec![batch])?;
+        Ok(stats)
+    }
+
+    pub(crate) fn commit_file_batches(
+        &self,
+        batches: Vec<FileBatch>,
+    ) -> Result<(CommitStats, Vec<FileCheckpoint>), IndexError> {
+        if batches.is_empty() {
+            return Ok((CommitStats::default(), Vec::new()));
+        }
         let mut since_merge = 0i64;
-        let mut committed_cp = FileCheckpoint::default();
+        let mut committed_cps = Vec::with_capacity(batches.len());
         let stats = self.with_tx(|tx| {
             let now = now_rfc3339_nano();
             let (gen, mut global_seq, mut sm) = read_meta_seqs_tx(tx)?;
-            let file_id = upsert_file_tx(tx, &batch.file, &now)?;
-            committed_cp = batch.file.clone();
-            committed_cp.file_id = file_id;
-            if committed_cp.lifecycle_state.is_empty() {
-                committed_cp.lifecycle_state = "active".to_string();
-            }
-            committed_cp.parser_version = committed_cp.parser_version.max(1);
-            if committed_cp.device_id.trim().is_empty() {
-                committed_cp.device_id = "local".to_string();
-            } else {
-                committed_cp.device_id = committed_cp.device_id.trim().to_string();
-            }
-            if committed_cp.store_id.trim().is_empty() {
-                committed_cp.store_id = "default".to_string();
-            } else {
-                committed_cp.store_id = committed_cp.store_id.trim().to_string();
-            }
+            let orig_seq = global_seq;
+            let orig_sm = sm;
             let mut st = CommitStats {
                 generation: gen,
                 ..Default::default()
             };
             let mut cwd_set = HashSet::new();
             let mut seen_sess = HashSet::new();
-            for sess in &batch.sessions {
-                if sess.session_uid.is_empty() || sess.agent.is_empty() {
-                    continue;
+
+            for batch in &batches {
+                let (file_id, existed_in_db) = upsert_file_with_exists_tx(tx, &batch.file, &now)?;
+                let mut committed_cp = batch.file.clone();
+                committed_cp.file_id = file_id;
+                if committed_cp.lifecycle_state.is_empty() {
+                    committed_cp.lifecycle_state = "active".to_string();
                 }
-                seen_sess.insert(sess.session_uid.clone());
-                commit_session_tx(
-                    tx,
-                    sess,
-                    file_id,
-                    batch.full_session_scan,
-                    &now,
-                    &mut global_seq,
-                    &mut sm,
-                    &mut st,
-                    &mut cwd_set,
-                )?;
+                committed_cp.parser_version = committed_cp.parser_version.max(1);
+                if committed_cp.device_id.trim().is_empty() {
+                    committed_cp.device_id = "local".to_string();
+                } else {
+                    committed_cp.device_id = committed_cp.device_id.trim().to_string();
+                }
+                if committed_cp.store_id.trim().is_empty() {
+                    committed_cp.store_id = "default".to_string();
+                } else {
+                    committed_cp.store_id = committed_cp.store_id.trim().to_string();
+                }
+                committed_cps.push(committed_cp);
+
+                seen_sess.clear();
+                for sess in &batch.sessions {
+                    if sess.session_uid.is_empty() || sess.agent.is_empty() {
+                        continue;
+                    }
+                    seen_sess.insert(sess.session_uid.clone());
+                    commit_session_tx(
+                        tx,
+                        sess,
+                        file_id,
+                        batch.full_session_scan,
+                        &now,
+                        &mut global_seq,
+                        &mut sm,
+                        &mut st,
+                        &mut cwd_set,
+                    )?;
+                }
+                if batch.full_session_scan && existed_in_db {
+                    retract_file_sessions_tx(
+                        tx,
+                        file_id,
+                        Some(&seen_sess),
+                        &now,
+                        &mut global_seq,
+                        &mut st,
+                        &mut cwd_set,
+                    )?;
+                }
             }
-            if batch.full_session_scan {
-                retract_file_sessions_tx(
-                    tx,
-                    file_id,
-                    Some(&seen_sess),
-                    &now,
-                    &mut global_seq,
-                    &mut st,
-                    &mut cwd_set,
-                )?;
+
+            if sm >= FTS_MERGE_THRESHOLD {
+                for tbl in [
+                    "idx_messages_fts",
+                    "idx_messages_trigram",
+                    "idx_messages_cjk",
+                ] {
+                    let _ = tx.execute_batch(&format!(
+                        "INSERT INTO {tbl}({tbl},rank) VALUES ('merge',64)"
+                    ));
+                }
+                sm = 0;
             }
-            for (k, v) in [
-                ("global_index_seq", global_seq.to_string()),
-                ("inserted_since_merge", sm.to_string()),
-            ] {
-                tx.execute(
+            if global_seq != orig_seq || sm != orig_sm {
+                let mut meta_stmt = tx.prepare_cached(
                     "UPDATE idx_meta SET value=?1,updated_at=?2 WHERE key=?3",
-                    params![v, now, k],
                 )?;
+                if global_seq != orig_seq {
+                    meta_stmt.execute(params![global_seq.to_string(), now, "global_index_seq"])?;
+                }
+                if sm != orig_sm {
+                    meta_stmt.execute(params![sm.to_string(), now, "inserted_since_merge"])?;
+                }
             }
             since_merge = sm;
             st.global_seq = global_seq;
@@ -1048,13 +1216,18 @@ impl Store {
 
         let dv: i64 = {
             let conn = self.db.lock();
-            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+            conn.prepare_cached("PRAGMA data_version")
+                .and_then(|mut st| st.query_row([], |r| r.get(0)))
                 .unwrap_or(0)
         };
         {
             let mut cache = self.mu.lock();
-            if cache.cp_ready && cache.cp_data_ver == dv && !committed_cp.path.is_empty() {
-                cache.cp_cache.insert(committed_cp.path.clone(), committed_cp);
+            if cache.cp_ready && cache.cp_data_ver == dv {
+                for cp in &committed_cps {
+                    if !cp.path.is_empty() {
+                        cache.cp_cache.insert(cp.path.clone(), cp.clone());
+                    }
+                }
             } else {
                 cache.cp_ready = false;
             }
@@ -1062,26 +1235,29 @@ impl Store {
         if since_merge >= FTS_MERGE_THRESHOLD {
             let _ = self.merge_fts();
         }
-        Ok(stats)
+        Ok((stats, committed_cps))
     }
 
     pub(crate) fn merge_fts(&self) -> Result<(), IndexError> {
-        let conn = self.db.lock();
-        for tbl in [
-            "idx_messages_fts",
-            "idx_messages_trigram",
-            "idx_messages_cjk",
-            "idx_doc_sections_fts",
-            "idx_doc_sections_trigram",
-            "idx_doc_sections_cjk",
-        ] {
-            let _ = conn.execute_batch(&format!("INSERT INTO {tbl}({tbl},rank) VALUES ('merge',64)"));
-        }
-        conn.execute(
-            "UPDATE idx_meta SET value='0',updated_at=?1 WHERE key='inserted_since_merge'",
-            params![now_rfc3339_nano()],
-        )?;
-        Ok(())
+        self.with_tx(|tx| {
+            for tbl in [
+                "idx_messages_fts",
+                "idx_messages_trigram",
+                "idx_messages_cjk",
+                "idx_doc_sections_fts",
+                "idx_doc_sections_trigram",
+                "idx_doc_sections_cjk",
+            ] {
+                let _ = tx.execute_batch(&format!(
+                    "INSERT INTO {tbl}({tbl},rank) VALUES ('merge',64)"
+                ));
+            }
+            tx.prepare_cached(
+                "UPDATE idx_meta SET value='0',updated_at=?1 WHERE key='inserted_since_merge'",
+            )?
+            .execute(params![now_rfc3339_nano()])?;
+            Ok(())
+        })
     }
 
     pub fn repair(&self) -> Result<bool, IndexError> {
@@ -1264,7 +1440,8 @@ impl Store {
                     return Ok(0);
                 }
             }
-            let mut stmt = conn.prepare("SELECT DISTINCT cwd FROM idx_sessions WHERE cwd<>''")?;
+            let mut stmt =
+                conn.prepare_cached("SELECT DISTINCT cwd FROM idx_sessions WHERE cwd<>''")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut pairs = Vec::new();
             for raw in rows.flatten() {
@@ -1321,7 +1498,9 @@ impl Store {
                 ..Default::default()
             };
             let mut cwd_set = HashSet::new();
-            for &fid in file_ids {
+
+            if file_ids.len() == 1 {
+                let fid = file_ids[0];
                 retract_file_sessions_tx(
                     tx,
                     fid,
@@ -1332,16 +1511,54 @@ impl Store {
                     &mut cwd_set,
                 )?;
                 if mark_missing {
-                    let _ = tx.execute(
-                        "UPDATE idx_files SET lifecycle_state='missing',byte_offset=0,size_bytes=0,updated_at=?1 WHERE file_id=?2",
-                        params![now, fid],
+                    let _ = tx
+                        .prepare_cached(
+                            "UPDATE idx_files SET lifecycle_state='missing',byte_offset=0,size_bytes=0,updated_at=?1 WHERE file_id=?2",
+                        )?
+                        .execute(params![now, fid]);
+                }
+            } else {
+                let mut by_fid: HashMap<i64, Vec<String>> = HashMap::with_capacity(file_ids.len());
+                for chunk in file_ids.chunks(200) {
+                    let ph = sql_placeholders(chunk.len());
+                    let q = format!(
+                        "SELECT DISTINCT source_file_id, session_uid FROM idx_messages WHERE source_file_id IN ({ph})"
                     );
+                    let mut stmt = tx.prepare(&q)?;
+                    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                    while let Some(r) = rows.next()? {
+                        let fid: i64 = r.get(0)?;
+                        let suid: String = r.get(1)?;
+                        if !suid.is_empty() {
+                            by_fid.entry(fid).or_default().push(suid);
+                        }
+                    }
+                }
+                for &fid in file_ids {
+                    if let Some(suids) = by_fid.get(&fid) {
+                        retract_known_file_sessions_tx(
+                            tx,
+                            fid,
+                            suids,
+                            &now,
+                            &mut global_seq,
+                            &mut stats,
+                            &mut cwd_set,
+                        )?;
+                    }
+                    if mark_missing {
+                        let _ = tx
+                            .prepare_cached(
+                                "UPDATE idx_files SET lifecycle_state='missing',byte_offset=0,size_bytes=0,updated_at=?1 WHERE file_id=?2",
+                            )?
+                            .execute(params![now, fid]);
+                    }
                 }
             }
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE idx_meta SET value=?1,updated_at=?2 WHERE key='global_index_seq'",
-                params![global_seq.to_string(), now],
-            )?;
+            )?
+            .execute(params![global_seq.to_string(), now])?;
             stats.global_seq = global_seq;
             stats.touched_cwds = sorted_set_keys(&cwd_set);
             Ok(stats)
@@ -1378,25 +1595,26 @@ fn scan_file_checkpoint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileCheck
 }
 
 pub(crate) fn read_meta_seqs_tx(tx: &Transaction<'_>) -> Result<(String, i64, i64), IndexError> {
-    let gen: String = tx.query_row(
-        "SELECT value FROM idx_meta WHERE key='index_generation'",
-        [],
-        |r| r.get(0),
+    let mut stmt = tx.prepare_cached(
+        "SELECT key, value FROM idx_meta WHERE key IN ('index_generation','global_index_seq','inserted_since_merge')",
     )?;
-    let seq_str: String = tx.query_row(
-        "SELECT value FROM idx_meta WHERE key='global_index_seq'",
-        [],
-        |r| r.get(0),
-    )?;
-    let merge_str: String = tx
-        .query_row(
-            "SELECT value FROM idx_meta WHERE key='inserted_since_merge'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
-    let global_seq = seq_str.parse::<i64>().unwrap_or(0);
-    let since_merge = merge_str.parse::<i64>().unwrap_or(0);
+    let mut rows = stmt.query([])?;
+    let mut gen_opt: Option<String> = None;
+    let mut global_seq = 0i64;
+    let mut since_merge = 0i64;
+    while let Some(r) = rows.next()? {
+        let k: String = r.get(0)?;
+        let v: String = r.get(1)?;
+        match k.as_str() {
+            "index_generation" => gen_opt = Some(v),
+            "global_index_seq" => global_seq = v.parse::<i64>().unwrap_or(0),
+            "inserted_since_merge" => since_merge = v.parse::<i64>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let Some(gen) = gen_opt else {
+        return Err(IndexError::Sql(rusqlite::Error::QueryReturnedNoRows));
+    };
     Ok((gen, global_seq, since_merge))
 }
 
@@ -1405,6 +1623,15 @@ pub(crate) fn upsert_file_tx(
     fc: &FileCheckpoint,
     now: &str,
 ) -> Result<i64, IndexError> {
+    let (file_id, _) = upsert_file_with_exists_tx(tx, fc, now)?;
+    Ok(file_id)
+}
+
+pub(crate) fn upsert_file_with_exists_tx(
+    tx: &Transaction<'_>,
+    fc: &FileCheckpoint,
+    now: &str,
+) -> Result<(i64, bool), IndexError> {
     let lifecycle_state = if fc.lifecycle_state.is_empty() {
         "active"
     } else {
@@ -1426,11 +1653,16 @@ pub(crate) fn upsert_file_tx(
     } else {
         Some(fc.last_error.as_str())
     };
-    tx.execute(
-        "INSERT INTO idx_files (agent,path,format_kind,inode,size_bytes,mtime_ns,byte_offset,line_count,tail_anchor_digest,sqlite_watermark,parser_version,lifecycle_state,last_error,device_id,store_id,workspace_key,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) ON CONFLICT(path) DO UPDATE SET agent=excluded.agent,format_kind=excluded.format_kind,inode=excluded.inode,size_bytes=excluded.size_bytes,mtime_ns=excluded.mtime_ns,byte_offset=excluded.byte_offset,line_count=excluded.line_count,tail_anchor_digest=excluded.tail_anchor_digest,sqlite_watermark=excluded.sqlite_watermark,parser_version=excluded.parser_version,lifecycle_state=excluded.lifecycle_state,last_error=excluded.last_error,device_id=CASE WHEN excluded.device_id<>'' THEN excluded.device_id ELSE idx_files.device_id END,store_id=CASE WHEN excluded.store_id<>'' THEN excluded.store_id ELSE idx_files.store_id END,workspace_key=CASE WHEN excluded.workspace_key<>'' THEN excluded.workspace_key ELSE idx_files.workspace_key END,updated_at=excluded.updated_at",
-        params![
+    let existing_fid: Option<i64> = tx
+        .prepare_cached("SELECT file_id FROM idx_files WHERE path=?1")?
+        .query_row(params![fc.path], |r| r.get(0))
+        .optional()?;
+    if let Some(fid) = existing_fid {
+        tx.prepare_cached(
+            "UPDATE idx_files SET agent=?1,format_kind=?2,inode=?3,size_bytes=?4,mtime_ns=?5,byte_offset=?6,line_count=?7,tail_anchor_digest=?8,sqlite_watermark=?9,parser_version=?10,lifecycle_state=?11,last_error=?12,device_id=CASE WHEN ?13<>'' THEN ?13 ELSE idx_files.device_id END,store_id=CASE WHEN ?14<>'' THEN ?14 ELSE idx_files.store_id END,workspace_key=CASE WHEN ?15<>'' THEN ?15 ELSE idx_files.workspace_key END,updated_at=?16 WHERE file_id=?17",
+        )?
+        .execute(params![
             fc.agent,
-            fc.path,
             fc.format_kind,
             fc.inode,
             fc.size_bytes,
@@ -1445,16 +1677,36 @@ pub(crate) fn upsert_file_tx(
             device_id,
             store_id,
             fc.workspace_key,
-            now
-        ],
-    )
+            now,
+            fid
+        ])
+        .map_err(|e| IndexError::msg(format!("upsert idx_files: {e}")))?;
+        return Ok((fid, true));
+    }
+    tx.prepare_cached(
+        "INSERT INTO idx_files (agent,path,format_kind,inode,size_bytes,mtime_ns,byte_offset,line_count,tail_anchor_digest,sqlite_watermark,parser_version,lifecycle_state,last_error,device_id,store_id,workspace_key,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+    )?
+    .execute(params![
+        fc.agent,
+        fc.path,
+        fc.format_kind,
+        fc.inode,
+        fc.size_bytes,
+        fc.mtime_ns,
+        fc.byte_offset,
+        fc.line_count as i64,
+        fc.tail_anchor_digest,
+        fc.sqlite_watermark,
+        parser_version,
+        lifecycle_state,
+        last_err_val,
+        device_id,
+        store_id,
+        fc.workspace_key,
+        now
+    ])
     .map_err(|e| IndexError::msg(format!("upsert idx_files: {e}")))?;
-    let file_id: i64 = tx.query_row(
-        "SELECT file_id FROM idx_files WHERE path=?1",
-        params![fc.path],
-        |r| r.get(0),
-    )?;
-    Ok(file_id)
+    Ok((tx.last_insert_rowid(), false))
 }
 
 #[derive(Default, Clone)]
@@ -1511,25 +1763,24 @@ pub(crate) fn commit_session_tx(
     }
 
     let prev_row = tx
-        .query_row(
+        .prepare_cached(
             "SELECT cwd,project_name,title,git_branch,primary_model,refs_text,started_at,ended_at,last_index_seq,retracted_seq,transcript_revision FROM idx_sessions WHERE session_uid=?1",
-            params![sess.session_uid],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i32>(10)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![sess.session_uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i32>(10)?,
+            ))
+        })
         .optional()?;
     let existed = prev_row.is_some();
     let (
@@ -1624,31 +1875,31 @@ pub(crate) fn commit_session_tx(
     };
     let refs_joined = dedup_strings(&refs).join("\n");
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO idx_sessions (session_uid,agent,native_session_id,parent_session_uid,parent_relation,origin_kind,title,project_name,cwd,git_branch,primary_model,refs_text,started_at,ended_at,message_count,transcript_revision,last_index_seq,retracted_seq,primary_file_id,status,device_id,store_id,workspace_key,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,1,0,0,?15,?16,?17,?18,?19,?20) ON CONFLICT(session_uid) DO UPDATE SET parent_session_uid=COALESCE(excluded.parent_session_uid,idx_sessions.parent_session_uid),parent_relation=COALESCE(excluded.parent_relation,idx_sessions.parent_relation),origin_kind=CASE WHEN excluded.origin_kind!='human' THEN excluded.origin_kind ELSE idx_sessions.origin_kind END,title=CASE WHEN excluded.title!='' THEN excluded.title ELSE idx_sessions.title END,project_name=CASE WHEN excluded.project_name!='' THEN excluded.project_name ELSE idx_sessions.project_name END,cwd=CASE WHEN excluded.cwd!='' THEN excluded.cwd ELSE idx_sessions.cwd END,git_branch=CASE WHEN excluded.git_branch!='' THEN excluded.git_branch ELSE idx_sessions.git_branch END,primary_model=CASE WHEN excluded.primary_model!='' THEN excluded.primary_model ELSE idx_sessions.primary_model END,refs_text=excluded.refs_text,started_at=excluded.started_at,ended_at=excluded.ended_at,primary_file_id=excluded.primary_file_id,status=excluded.status,device_id=CASE WHEN excluded.device_id<>'' THEN excluded.device_id ELSE idx_sessions.device_id END,store_id=CASE WHEN excluded.store_id<>'' THEN excluded.store_id ELSE idx_sessions.store_id END,workspace_key=CASE WHEN excluded.workspace_key<>'' THEN excluded.workspace_key ELSE idx_sessions.workspace_key END,updated_at=excluded.updated_at",
-        params![
-            sess.session_uid,
-            sess.agent,
-            sess.native_session_id,
-            parent_uid,
-            parent_rel,
-            origin_kind,
-            title_val,
-            project_name,
-            cwd,
-            branch_val,
-            model_val,
-            refs_joined,
-            started_at,
-            ended_at,
-            file_id,
-            status_val,
-            dev_id,
-            store_id,
-            ws_key,
-            now
-        ],
-    )
+    )?
+    .execute(params![
+        sess.session_uid,
+        sess.agent,
+        sess.native_session_id,
+        parent_uid,
+        parent_rel,
+        origin_kind,
+        title_val,
+        project_name,
+        cwd,
+        branch_val,
+        model_val,
+        refs_joined,
+        started_at,
+        ended_at,
+        file_id,
+        status_val,
+        dev_id,
+        store_id,
+        ws_key,
+        now
+    ])
     .map_err(|e| IndexError::msg(format!("upsert idx_sessions {}: {e}", sess.session_uid)))?;
 
     let mut existing: HashMap<String, ExistingMsgMeta> = HashMap::new();
@@ -1656,13 +1907,13 @@ pub(crate) fn commit_session_tx(
     let mut existing_by_native: HashMap<String, String> = HashMap::new();
     let mut max_ord = 0i32;
 
-    if !full_scan && sess.withdrawn_uids.is_empty() && sess.messages.len() <= 32 {
-        if existed {
-            max_ord = tx.query_row(
-                "SELECT COALESCE(MAX(ordinal),0) FROM idx_messages WHERE session_uid=?1",
-                params![sess.session_uid],
-                |r| r.get(0),
-            )?;
+    if existed {
+        if !full_scan && sess.withdrawn_uids.is_empty() && sess.messages.len() <= 32 {
+            max_ord = tx
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(ordinal),0) FROM idx_messages WHERE session_uid=?1",
+                )?
+                .query_row(params![sess.session_uid], |r| r.get(0))?;
             let mut q_uids = Vec::new();
             let mut q_natives = Vec::new();
             for m in &sess.messages {
@@ -1712,41 +1963,45 @@ pub(crate) fn commit_session_tx(
                     existing.insert(uid, em);
                 }
             }
-        }
-    } else {
-        let mut stmt = tx.prepare(
-            "SELECT message_uid,content_sha256,ordinal,role,native_msg_id,COALESCE(turn_kind,'human'),locator_kind,source_locator,COALESCE(source_file_id,0),created_at FROM idx_messages WHERE session_uid=?1",
-        )?;
-        let mut rows = stmt.query(params![sess.session_uid])?;
-        while let Some(row) = rows.next()? {
-            let uid: String = row.get(0)?;
-            let role: String = row.get(3)?;
-            let native_id: String = row.get(4)?;
-            let em = ExistingMsgMeta {
-                hash: row.get(1)?,
-                ord: row.get(2)?,
-                turn: row.get(5)?,
-                loc_kind: row.get(6)?,
-                loc_json: row.get(7)?,
-                src_fid: row.get(8)?,
-                created_at: row.get(9)?,
-            };
-            if em.src_fid == file_id || em.src_fid == 0 {
-                existing_from_file.insert(uid.clone());
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "SELECT message_uid,content_sha256,ordinal,role,native_msg_id,COALESCE(turn_kind,'human'),locator_kind,source_locator,COALESCE(source_file_id,0),created_at FROM idx_messages WHERE session_uid=?1",
+            )?;
+            let mut rows = stmt.query(params![sess.session_uid])?;
+            while let Some(row) = rows.next()? {
+                let uid: String = row.get(0)?;
+                let role: String = row.get(3)?;
+                let native_id: String = row.get(4)?;
+                let em = ExistingMsgMeta {
+                    hash: row.get(1)?,
+                    ord: row.get(2)?,
+                    turn: row.get(5)?,
+                    loc_kind: row.get(6)?,
+                    loc_json: row.get(7)?,
+                    src_fid: row.get(8)?,
+                    created_at: row.get(9)?,
+                };
+                if em.src_fid == file_id || em.src_fid == 0 {
+                    existing_from_file.insert(uid.clone());
+                }
+                if !native_id.is_empty() {
+                    existing_by_native.insert(format!("{role}\0{native_id}"), uid.clone());
+                }
+                max_ord = max_ord.max(em.ord);
+                existing.insert(uid, em);
             }
-            if !native_id.is_empty() {
-                existing_by_native.insert(format!("{role}\0{native_id}"), uid.clone());
-            }
-            max_ord = max_ord.max(em.ord);
-            existing.insert(uid, em);
         }
     }
 
     let mut session_changed = !existed;
     let mut session_last_seq = prev_last_seq;
     let mut session_retract_seq = prev_retract_seq;
-    let mut seen_uids: HashSet<String> = HashSet::new();
+    let mut seen_uids: HashSet<String> = HashSet::with_capacity(sess.messages.len());
     let ord_off = if !full_scan && max_ord > 0 { max_ord } else { 0 };
+    let mut new_sess_inserted_cnt = 0i64;
+    let mut new_sess_started_at = String::new();
+    let mut new_sess_ended_at = String::new();
+    let mut any_old_uid_replaced = false;
 
     for m in &sess.messages {
         if m.message_uid.is_empty() {
@@ -1761,7 +2016,9 @@ pub(crate) fn commit_session_tx(
         {
             continue;
         }
-        seen_uids.insert(m.message_uid.clone());
+        if !seen_uids.insert(m.message_uid.clone()) {
+            any_old_uid_replaced = true;
+        }
         let eff_ord = m.ordinal + ord_off;
         let hash = content_sha256(&m.dialogue_text);
         let loc_kind = if m.locator_kind.is_empty() {
@@ -1792,19 +2049,11 @@ pub(crate) fn commit_session_tx(
         let exists = prev_opt.is_some();
         let prev = prev_opt.unwrap_or_default();
         if prev.turn == "duplicate" && turn_kind == "human" && prev.hash == hash {
-            let query = format!(
-                "SELECT EXISTS (SELECT 1 FROM idx_messages m JOIN idx_sessions s ON s.session_uid=m.session_uid WHERE m.content_sha256=?1 AND m.role=?2 AND m.turn_kind='human' AND s.cwd=?3 AND {})",
-                scope_where_sql(
-                    &Scope {
-                        all: true,
-                        ..Default::default()
-                    },
-                    "s.",
-                    true
-                )
-            );
-            let visible_copy: i32 =
-                tx.query_row(&query, params![hash, m.role, cwd], |r| r.get(0))?;
+            let visible_copy: i32 = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM idx_messages m JOIN idx_sessions s ON s.session_uid=m.session_uid WHERE m.content_sha256=?1 AND m.role=?2 AND m.turn_kind='human' AND s.cwd=?3 AND COALESCE(s.origin_kind,'human') IN ('human','acp_worker') AND COALESCE(s.parent_relation,'')<>'subagent')",
+                )?
+                .query_row(params![hash, m.role, cwd], |r| r.get(0))?;
             if visible_copy != 0 {
                 turn_kind = "duplicate".to_string();
             }
@@ -1824,77 +2073,18 @@ pub(crate) fn commit_session_tx(
                     }
                 }
             }
-            if !old_uid.is_empty() {
-                tx.execute(
-                    "UPDATE idx_messages SET message_uid=?1,ordinal=?2,turn_kind=?3,created_at=?4,dialogue_text=?5,byte_len=?6,content_sha256=?7,index_seq=?8,locator_kind=?9,source_file_id=?10,source_locator=?11 WHERE message_uid=?12",
-                    params![
-                        m.message_uid,
-                        eff_ord,
-                        turn_kind,
-                        m.created_at,
-                        m.dialogue_text,
-                        m.dialogue_text.len() as i64,
-                        hash,
-                        *global_seq,
-                        loc_kind,
-                        file_id,
-                        loc_json,
-                        old_uid
-                    ],
-                )
-                .map_err(|e| IndexError::msg(format!("replace idx_messages {}: {e}", m.message_uid)))?;
-                session_retract_seq = *global_seq;
-                existing.remove(&old_uid);
-                existing_from_file.remove(&old_uid);
-                stats.messages_removed += 1;
-            } else {
-                tx.execute(
-                    "INSERT INTO idx_messages (message_uid,session_uid,ordinal,native_msg_id,role,turn_kind,created_at,dialogue_text,byte_len,content_sha256,index_seq,locator_kind,source_file_id,source_locator) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                    params![
-                        m.message_uid,
-                        sess.session_uid,
-                        eff_ord,
-                        m.native_msg_id,
-                        m.role,
-                        turn_kind,
-                        m.created_at,
-                        m.dialogue_text,
-                        m.dialogue_text.len() as i64,
-                        hash,
-                        *global_seq,
-                        loc_kind,
-                        file_id,
-                        loc_json
-                    ],
-                )
-                .map_err(|e| IndexError::msg(format!("insert idx_messages {}: {e}", m.message_uid)))?;
-            }
-            if !m.native_msg_id.is_empty() {
-                existing_by_native.insert(
-                    format!("{}\0{}", m.role, m.native_msg_id),
-                    m.message_uid.clone(),
-                );
-            }
-            if turn_kind == "human"
+            let check_dup = turn_kind == "human"
                 && m.dialogue_text.len() >= 48
                 && !hash.is_empty()
                 && (origin_kind == "human" || origin_kind == "acp_worker")
-                && sess.parent_relation != "subagent"
-            {
-                tx.execute(
-                    "UPDATE idx_messages SET turn_kind='duplicate' WHERE content_sha256=?1 AND role=?2 AND turn_kind='human' AND message_uid<>?3 AND session_uid IN (SELECT session_uid FROM idx_sessions WHERE cwd=?4)",
-                    params![hash, m.role, m.message_uid, cwd],
-                )?;
-            }
-            session_last_seq = *global_seq;
-            session_changed = true;
-            stats.messages_written += 1;
-        } else if prev.hash != hash {
-            *global_seq += 1;
-            *since_merge += 1;
-            tx.execute(
-                "UPDATE idx_messages SET ordinal=?1,turn_kind=?2,created_at=?3,dialogue_text=?4,byte_len=?5,content_sha256=?6,index_seq=?7,locator_kind=?8,source_file_id=?9,source_locator=?10 WHERE message_uid=?11",
-                params![
+                && sess.parent_relation != "subagent";
+            if !old_uid.is_empty() {
+                any_old_uid_replaced = true;
+                tx.prepare_cached(
+                    "UPDATE idx_messages SET message_uid=?1,ordinal=?2,turn_kind=?3,created_at=?4,dialogue_text=?5,byte_len=?6,content_sha256=?7,index_seq=?8,locator_kind=?9,source_file_id=?10,source_locator=?11 WHERE message_uid=?12",
+                )?
+                .execute(params![
+                    m.message_uid,
                     eff_ord,
                     turn_kind,
                     m.created_at,
@@ -1905,9 +2095,88 @@ pub(crate) fn commit_session_tx(
                     loc_kind,
                     file_id,
                     loc_json,
-                    m.message_uid
-                ],
-            )
+                    old_uid
+                ])
+                .map_err(|e| IndexError::msg(format!("replace idx_messages {}: {e}", m.message_uid)))?;
+                session_retract_seq = *global_seq;
+                existing.remove(&old_uid);
+                existing_from_file.remove(&old_uid);
+                stats.messages_removed += 1;
+                if check_dup {
+                    tx.prepare_cached(
+                        "UPDATE idx_messages SET turn_kind='duplicate' WHERE content_sha256=?1 AND role=?2 AND turn_kind='human' AND message_uid<>?3 AND EXISTS (SELECT 1 FROM idx_sessions s WHERE s.session_uid=idx_messages.session_uid AND s.cwd=?4)",
+                    )?
+                    .execute(params![hash, m.role, m.message_uid, cwd])?;
+                }
+            } else {
+                if check_dup {
+                    tx.prepare_cached(
+                        "UPDATE idx_messages SET turn_kind='duplicate' WHERE content_sha256=?1 AND role=?2 AND turn_kind='human' AND EXISTS (SELECT 1 FROM idx_sessions s WHERE s.session_uid=idx_messages.session_uid AND s.cwd=?3)",
+                    )?
+                    .execute(params![hash, m.role, cwd])?;
+                }
+                tx.prepare_cached(
+                    "INSERT INTO idx_messages (message_uid,session_uid,ordinal,native_msg_id,role,turn_kind,created_at,dialogue_text,byte_len,content_sha256,index_seq,locator_kind,source_file_id,source_locator) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                )?
+                .execute(params![
+                    m.message_uid,
+                    sess.session_uid,
+                    eff_ord,
+                    m.native_msg_id,
+                    m.role,
+                    turn_kind,
+                    m.created_at,
+                    m.dialogue_text,
+                    m.dialogue_text.len() as i64,
+                    hash,
+                    *global_seq,
+                    loc_kind,
+                    file_id,
+                    loc_json
+                ])
+                .map_err(|e| IndexError::msg(format!("insert idx_messages {}: {e}", m.message_uid)))?;
+                new_sess_inserted_cnt += 1;
+                if !m.created_at.is_empty() {
+                    if new_sess_started_at.is_empty()
+                        || compare_timestamp_strings(&m.created_at, &new_sess_started_at) < 0
+                    {
+                        new_sess_started_at = m.created_at.clone();
+                    }
+                    if new_sess_ended_at.is_empty()
+                        || compare_timestamp_strings(&m.created_at, &new_sess_ended_at) > 0
+                    {
+                        new_sess_ended_at = m.created_at.clone();
+                    }
+                }
+            }
+            if !m.native_msg_id.is_empty() {
+                existing_by_native.insert(
+                    format!("{}\0{}", m.role, m.native_msg_id),
+                    m.message_uid.clone(),
+                );
+            }
+            session_last_seq = *global_seq;
+            session_changed = true;
+            stats.messages_written += 1;
+        } else if prev.hash != hash {
+            *global_seq += 1;
+            *since_merge += 1;
+            tx.prepare_cached(
+                "UPDATE idx_messages SET ordinal=?1,turn_kind=?2,created_at=?3,dialogue_text=?4,byte_len=?5,content_sha256=?6,index_seq=?7,locator_kind=?8,source_file_id=?9,source_locator=?10 WHERE message_uid=?11",
+            )?
+            .execute(params![
+                eff_ord,
+                turn_kind,
+                m.created_at,
+                m.dialogue_text,
+                m.dialogue_text.len() as i64,
+                hash,
+                *global_seq,
+                loc_kind,
+                file_id,
+                loc_json,
+                m.message_uid
+            ])
             .map_err(|e| IndexError::msg(format!("update idx_messages {}: {e}", m.message_uid)))?;
             session_last_seq = *global_seq;
             session_changed = true;
@@ -1918,37 +2187,47 @@ pub(crate) fn commit_session_tx(
             || prev.src_fid != file_id
             || prev.loc_json != loc_json
         {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE idx_messages SET ordinal=?1,turn_kind=?2,locator_kind=?3,source_file_id=?4,source_locator=?5 WHERE message_uid=?6",
-                params![eff_ord, turn_kind, loc_kind, file_id, loc_json, m.message_uid],
-            )?;
+            )?
+            .execute(params![
+                eff_ord,
+                turn_kind,
+                loc_kind,
+                file_id,
+                loc_json,
+                m.message_uid
+            ])?;
         }
     }
 
     let mut to_delete: HashSet<String> = HashSet::new();
-    for wuid in &sess.withdrawn_uids {
-        if existing.contains_key(wuid) {
-            to_delete.insert(wuid.clone());
+    if existed {
+        for wuid in &sess.withdrawn_uids {
+            if existing.contains_key(wuid) {
+                to_delete.insert(wuid.clone());
+            }
         }
-    }
-    if full_scan {
-        for old_uid in &existing_from_file {
-            if !seen_uids.contains(old_uid) {
-                to_delete.insert(old_uid.clone());
+        if full_scan {
+            for old_uid in &existing_from_file {
+                if !seen_uids.contains(old_uid) {
+                    to_delete.insert(old_uid.clone());
+                }
             }
         }
     }
-    for del_uid in to_delete {
-        let n = tx.execute(
-            "DELETE FROM idx_messages WHERE message_uid=?1",
-            params![del_uid],
-        )?;
-        if n > 0 {
-            *global_seq += 1;
-            session_retract_seq = *global_seq;
-            session_last_seq = *global_seq;
-            session_changed = true;
-            stats.messages_removed += 1;
+    if !to_delete.is_empty() {
+        let mut del_stmt =
+            tx.prepare_cached("DELETE FROM idx_messages WHERE message_uid=?1")?;
+        for del_uid in &to_delete {
+            let n = del_stmt.execute(params![del_uid])?;
+            if n > 0 {
+                *global_seq += 1;
+                session_retract_seq = *global_seq;
+                session_last_seq = *global_seq;
+                session_changed = true;
+                stats.messages_removed += 1;
+            }
         }
     }
 
@@ -1957,17 +2236,38 @@ pub(crate) fn commit_session_tx(
         if existed && session_changed {
             next_rev += 1;
         }
-        update_session_agg_tx(
-            tx,
-            &sess.session_uid,
-            next_rev,
-            full_scan,
-            &started_at,
-            &ended_at,
-            session_last_seq,
-            session_retract_seq,
-            now,
-        )?;
+        if !existed && !any_old_uid_replaced && to_delete.is_empty() {
+            let (s_at, e_at) = if full_scan {
+                (new_sess_started_at.as_str(), new_sess_ended_at.as_str())
+            } else {
+                (started_at.as_str(), ended_at.as_str())
+            };
+            tx.prepare_cached(
+                "UPDATE idx_sessions SET message_count=?1,transcript_revision=?2,started_at=?3,ended_at=?4,last_index_seq=?5,retracted_seq=?6,updated_at=?7 WHERE session_uid=?8",
+            )?
+            .execute(params![
+                new_sess_inserted_cnt,
+                next_rev,
+                s_at,
+                e_at,
+                session_last_seq,
+                session_retract_seq,
+                now,
+                sess.session_uid
+            ])?;
+        } else {
+            update_session_agg_tx(
+                tx,
+                &sess.session_uid,
+                next_rev,
+                full_scan,
+                &started_at,
+                &ended_at,
+                session_last_seq,
+                session_retract_seq,
+                now,
+            )?;
+        }
     }
     if session_changed {
         stats.sessions_updated += 1;
@@ -1990,20 +2290,27 @@ fn update_session_agg_tx(
     retract_seq: i64,
     now: &str,
 ) -> Result<(), IndexError> {
-    let msg_count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM idx_messages WHERE session_uid=?1",
-        params![suid],
-        |r| r.get(0),
-    )?;
+    let msg_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM idx_messages WHERE session_uid=?1")?
+        .query_row(params![suid], |r| r.get(0))?;
     let (s_at, e_at) = if recompute_bounds {
         recompute_session_time_bounds_tx(tx, suid)?
     } else {
         (started_at.to_string(), ended_at.to_string())
     };
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE idx_sessions SET message_count=?1,transcript_revision=?2,started_at=?3,ended_at=?4,last_index_seq=?5,retracted_seq=?6,updated_at=?7 WHERE session_uid=?8",
-        params![msg_count, next_rev, s_at, e_at, last_seq, retract_seq, now, suid],
-    )?;
+    )?
+    .execute(params![
+        msg_count,
+        next_rev,
+        s_at,
+        e_at,
+        last_seq,
+        retract_seq,
+        now,
+        suid
+    ])?;
     Ok(())
 }
 
@@ -2018,8 +2325,9 @@ fn retract_file_sessions_tx(
 ) -> Result<(), IndexError> {
     let mut suids = Vec::new();
     {
-        let mut stmt =
-            tx.prepare("SELECT DISTINCT session_uid FROM idx_messages WHERE source_file_id=?1")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT DISTINCT session_uid FROM idx_messages WHERE source_file_id=?1",
+        )?;
         let rows = stmt.query_map(params![file_id], |r| r.get::<_, String>(0))?;
         for u in rows.flatten() {
             if !u.is_empty() && !keep.map(|k| k.contains(&u)).unwrap_or(false) {
@@ -2027,25 +2335,37 @@ fn retract_file_sessions_tx(
             }
         }
     }
+    retract_known_file_sessions_tx(tx, file_id, &suids, now, global_seq, stats, cwd_set)
+}
+
+fn retract_known_file_sessions_tx(
+    tx: &Transaction<'_>,
+    file_id: i64,
+    suids: &[String],
+    now: &str,
+    global_seq: &mut i64,
+    stats: &mut CommitStats,
+    cwd_set: &mut HashSet<String>,
+) -> Result<(), IndexError> {
     for suid in suids {
-        let n = tx.execute(
-            "DELETE FROM idx_messages WHERE session_uid=?1 AND source_file_id=?2",
-            params![suid, file_id],
-        )?;
+        let n = tx
+            .prepare_cached(
+                "DELETE FROM idx_messages WHERE session_uid=?1 AND source_file_id=?2",
+            )?
+            .execute(params![suid, file_id])?;
         if n > 0 {
             *global_seq += 1;
             stats.messages_removed += n;
             stats.sessions_updated += 1;
             let (scwd, prev_rev): (String, i32) = tx
-                .query_row(
+                .prepare_cached(
                     "SELECT cwd,transcript_revision FROM idx_sessions WHERE session_uid=?1",
-                    params![suid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                )?
+                .query_row(params![suid], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap_or_default();
             let _ = update_session_agg_tx(
                 tx,
-                &suid,
+                suid,
                 prev_rev.max(1) + 1,
                 true,
                 "",
@@ -2149,10 +2469,16 @@ fn restore_message_time_tx(
     hash: &str,
 ) -> Result<bool, IndexError> {
     let n = tx
-        .execute(
+        .prepare_cached(
             "UPDATE idx_messages SET created_at=?1 WHERE message_uid=?2 AND session_uid=?3 AND content_sha256=?4 AND created_at='' AND COALESCE(source_file_id,0)=?5",
-            params![msg.created_at, msg.message_uid, session_uid, hash, file_id],
-        )
+        )?
+        .execute(params![
+            msg.created_at,
+            msg.message_uid,
+            session_uid,
+            hash,
+            file_id
+        ])
         .map_err(|e| IndexError::msg(format!("restore indexed message timestamp: {e}")))?;
     Ok(n == 1)
 }
@@ -2161,8 +2487,9 @@ fn recompute_session_time_bounds_tx(
     tx: &Transaction<'_>,
     session_uid: &str,
 ) -> Result<(String, String), IndexError> {
-    let mut stmt =
-        tx.prepare("SELECT created_at FROM idx_messages WHERE session_uid=?1 AND created_at<>''")?;
+    let mut stmt = tx.prepare_cached(
+        "SELECT created_at FROM idx_messages WHERE session_uid=?1 AND created_at<>''",
+    )?;
     let rows = stmt.query_map(params![session_uid], |r| r.get::<_, String>(0))?;
     let mut started_at = String::new();
     let mut ended_at = String::new();

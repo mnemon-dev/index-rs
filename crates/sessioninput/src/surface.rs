@@ -1,11 +1,14 @@
+use std::borrow::Cow;
+
 use serde_json::Value;
 
+use crate::envelopes::trim_start_fast;
 use crate::generations::is_known_dsh_event;
 use crate::lines::LineReader;
 use crate::read_engine::Scan;
 use crate::session::{
     bool_at, event_time, field, hidden, is_ongoing_finish_reason, is_tool_call_part_type, list_opt,
-    phase_of, str_at, string_value, val_at, Message, ReplyPhase,
+    phase_of, str_cow, string_value_cow, val_at, Message, ReplyPhase,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -40,7 +43,7 @@ impl LineReader {
             }
         }
         let seq = self.next_dsh_seq;
-        let raw = str_at(o, &[seq_field]);
+        let raw = str_cow(o, &[seq_field]);
         if !raw.is_empty() {
             let Ok(n) = raw.parse::<i64>() else {
                 anyhow::bail!("DSH sequence discontinuity: expected {}", seq);
@@ -56,9 +59,9 @@ impl LineReader {
     }
 
     pub(crate) fn dsh(&mut self, s: &mut Scan, o: &Value) -> anyhow::Result<()> {
-        let typ = str_at(o, &["type"]);
-        if typ == "session" {
-            let v = str_at(o, &["version"]);
+        let typ = str_cow(o, &["type"]);
+        if typ.as_ref() == "session" {
+            let v = str_cow(o, &["version"]);
             if !v.is_empty() {
                 self.strict_dsh = true;
                 match v.parse::<i32>() {
@@ -66,9 +69,9 @@ impl LineReader {
                     _ => anyhow::bail!("unsupported DSH session version {:?}", v),
                 }
             }
-            self.declare(s, &str_at(o, &["id"]));
+            self.declare(s, &str_cow(o, &["id"]));
             self.seeded = bool_at(o, "isSeeded");
-            let raw_seed = str_at(o, &["seedLength"]);
+            let raw_seed = str_cow(o, &["seedLength"]);
             if !raw_seed.is_empty() {
                 match raw_seed.parse::<i64>() {
                     Ok(n) if n >= 0 => self.seed_length = n,
@@ -76,22 +79,24 @@ impl LineReader {
                 }
             }
             let mut relation = "fork";
-            let origin = str_at(o, &["origin"]).to_ascii_lowercase();
-            let del_depth = str_at(o, &["delegationDepth"]);
-            if origin == "subagent" || (!del_depth.is_empty() && del_depth != "0") {
+            let origin = str_cow(o, &["origin"]);
+            let del_depth = str_cow(o, &["delegationDepth"]);
+            if origin.eq_ignore_ascii_case("subagent") || (!del_depth.is_empty() && del_depth.as_ref() != "0") {
                 relation = "subagent";
                 if let Some(t_idx) = self.t_idx {
                     s.tr_mut(t_idx).origin_kind = "subagent".to_string();
                 }
-            } else if matches!(
-                origin.as_str(),
-                "cron" | "scheduled" | "automation" | "headless" | "heartbeat"
-            ) {
+            } else if origin.eq_ignore_ascii_case("cron")
+                || origin.eq_ignore_ascii_case("scheduled")
+                || origin.eq_ignore_ascii_case("automation")
+                || origin.eq_ignore_ascii_case("headless")
+                || origin.eq_ignore_ascii_case("heartbeat")
+            {
                 if let Some(t_idx) = self.t_idx {
                     s.tr_mut(t_idx).origin_kind = "automated".to_string();
                 }
             }
-            let parent_sess = str_at(o, &["parentSession"]);
+            let parent_sess = str_cow(o, &["parentSession"]);
             if let Some(t_idx) = self.t_idx {
                 s.tr_mut(t_idx).link(&parent_sess, relation);
             }
@@ -102,22 +107,27 @@ impl LineReader {
         if seq < self.seed_length {
             return Ok(());
         }
-        if self.seeded && typ == "session/end-seed" && bool_at(o, "data.inherited") {
+        if self.seeded && typ.as_ref() == "session/end-seed" && bool_at(o, "data.inherited") {
             self.surface.clear();
             return Ok(());
         }
         let d = field(o, "data").unwrap_or(&Value::Null);
         if let Some(op) = field(o, "surfaceOp") {
-            if str_at(op, &["op"]) == "replace" && !is_dsh_compaction_surface_event(&typ, d) {
-                let lo = str_at(op, &["startSeq", "start"])
+            if str_cow(op, &["op"]).as_ref() == "replace" && !is_dsh_compaction_surface_event(&typ, d) {
+                let lo = str_cow(op, &["startSeq", "start"])
                     .parse::<i64>()
                     .map_err(|_| anyhow::anyhow!("invalid surface replacement"))?;
-                let hi = str_at(op, &["endSeq", "end"])
+                let hi = str_cow(op, &["endSeq", "end"])
                     .parse::<i64>()
                     .map_err(|_| anyhow::anyhow!("invalid surface replacement"))?;
                 let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
-                for ev in &mut self.surface {
-                    if ev.seq >= lo && ev.seq <= hi && ev.seq < seq {
+                let end_hi = hi.min(seq - 1);
+                if lo <= end_hi {
+                    let start_idx = self.surface.partition_point(|ev| ev.seq < lo);
+                    for ev in &mut self.surface[start_idx..] {
+                        if ev.seq > end_hi {
+                            break;
+                        }
                         ev.hidden = true;
                     }
                 }
@@ -125,66 +135,95 @@ impl LineReader {
         }
         let mut e = SurfaceEvent {
             seq,
-            typ: typ.clone(),
-            turn: str_at(o, &["data.turn"]),
+            typ: String::new(),
+            turn: String::new(),
             msg: Message::default(),
-            hidden: str_at(o, &["surface"]) == "shadowed",
+            hidden: str_cow(o, &["surface"]).as_ref() == "shadowed",
             input_only: false,
         };
         let m = match field(d, "message") {
             Some(mv) if mv.is_object() => mv,
             _ => d,
         };
-        match typ.as_str() {
-            "turn/start" => {}
-            "turn/end" => match str_at(d, &["reason.kind"]).as_str() {
-                "" | "completed" => {}
-                "max-tokens" => e.input_only = true,
-                _ => e.hidden = true,
-            },
+        match typ.as_ref() {
+            "turn/start" => {
+                e.typ = typ.into_owned();
+                e.turn = str_cow(o, &["data.turn"]).into_owned();
+            }
+            "turn/end" => {
+                e.typ = typ.into_owned();
+                e.turn = str_cow(o, &["data.turn"]).into_owned();
+                match str_cow(d, &["reason.kind"]).as_ref() {
+                    "" | "completed" => {}
+                    "max-tokens" => e.input_only = true,
+                    _ => e.hidden = true,
+                }
+            }
             "user/message" | "assistant/message" => {
-                let role = typ.strip_suffix("/message").unwrap_or("");
-                let given = str_at(m, &["role"]);
-                if !given.is_empty() && given != role {
+                let role: &'static str = if typ.as_ref() == "user/message" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let given = str_cow(m, &["role"]);
+                if !given.is_empty() && given.as_ref() != role {
                     return Ok(());
                 }
                 let source = val_at(d, &["source", "message.source"]).unwrap_or(&Value::Null);
-                let kind = str_at(source, &["kind"]);
-                if str_at(source, &["plugin"]) == "dsh-mnemon"
-                    || (role == "user" && kind != "user")
+                let kind = str_cow(source, &["kind"]);
+                if str_cow(source, &["plugin"]).as_ref() == "dsh-mnemon"
+                    || (role == "user" && kind.as_ref() != "user")
                     || (role == "assistant"
                         && !kind.is_empty()
-                        && kind != "model"
-                        && kind != "assistant")
+                        && kind.as_ref() != "model"
+                        && kind.as_ref() != "assistant")
                 {
                     return Ok(());
                 }
+                e.typ = typ.into_owned();
+                e.turn = str_cow(o, &["data.turn"]).into_owned();
                 let content = val_at(d, &["content", "message.content"]);
-                let mut phase = phase_of(&str_at(d, &["message.phase", "phase"]));
+                let mut phase = phase_of(&str_cow(d, &["message.phase", "phase"]));
                 let body = if let Some(s_lit) = content.and_then(|c| c.as_str()) {
                     s_lit.to_string()
                 } else {
-                    let mut parts = Vec::new();
+                    let mut first_part: Option<String> = None;
+                    let mut multi_buf: Option<String> = None;
                     for part in list_opt(content) {
-                        if is_tool_call_part_type(&str_at(part, &["type"])) {
+                        let pt = str_cow(part, &["type"]);
+                        if is_tool_call_part_type(&pt) {
                             phase = ReplyPhase::Intermediate;
                         }
-                        if str_at(part, &["type"]) == "text"
+                        if pt.as_ref() == "text"
                             && !bool_at(part, "thought")
                             && !hidden(part)
                         {
-                            let txt = str_at(part, &["text"]).trim().to_string();
-                            if !txt.is_empty() {
-                                parts.push(txt);
+                            let txt_cow = str_cow(part, &["text"]);
+                            let trimmed = txt_cow.trim();
+                            if !trimmed.is_empty() {
+                                if let Some(buf) = &mut multi_buf {
+                                    buf.push_str("\n\n");
+                                    buf.push_str(trimmed);
+                                } else if let Some(prev) = first_part.take() {
+                                    let mut buf = String::with_capacity(prev.len() + 2 + trimmed.len() + 32);
+                                    buf.push_str(&prev);
+                                    buf.push_str("\n\n");
+                                    buf.push_str(trimmed);
+                                    multi_buf = Some(buf);
+                                } else {
+                                    first_part = Some(trimmed.to_string());
+                                }
                             }
                         }
                     }
-                    parts.join("\n\n")
+                    multi_buf.or(first_part).unwrap_or_default()
                 };
-                let mut key = str_at(m, &["id"]);
-                if key.is_empty() {
-                    key = seq.to_string();
-                }
+                let key_cow = str_cow(m, &["id"]);
+                let key = if key_cow.is_empty() {
+                    seq.to_string()
+                } else {
+                    key_cow.into_owned()
+                };
                 let tool_calls = val_at(
                     d,
                     &[
@@ -194,7 +233,7 @@ impl LineReader {
                         "tool_calls",
                     ],
                 );
-                let finish = str_at(
+                let finish = str_cow(
                     d,
                     &[
                         "message.finishReason",
@@ -263,7 +302,7 @@ impl LineReader {
                         t.cur_line_no = m.line_no;
                         if m.role == "assistant"
                             && m.phase == ReplyPhase::Intermediate
-                            && m.text.trim().is_empty()
+                            && trim_start_fast(&m.text).is_empty()
                         {
                             if let Some(last) = t.pending.last_mut() {
                                 if last.role == "assistant" && last.phase == ReplyPhase::Unmarked {
@@ -271,7 +310,7 @@ impl LineReader {
                                 }
                             }
                         }
-                        t.say_phase(&m.id, &m.role, &m.text, &m.at, m.phase);
+                        t.say_phase_cow(&m.id, &m.role, Cow::Owned(m.text), &m.at, m.phase);
                     }
                 }
             }
@@ -280,8 +319,8 @@ impl LineReader {
     }
 
     pub(crate) fn ide_patch(&mut self, o: &Value) -> anyhow::Result<()> {
-        let kind = str_at(o, &["kind"]);
-        if kind == "0" {
+        let kind = str_cow(o, &["kind"]);
+        if kind.as_ref() == "0" {
             self.snapshot = field(o, "v").cloned();
             return Ok(());
         }
@@ -309,7 +348,7 @@ fn patch_value(cur: Value, keys: &[Value], kind: &str, op: &Value) -> anyhow::Re
             "1" => Ok(field(op, "v").cloned().unwrap_or(Value::Null)),
             "2" => {
                 let mut old = cur.as_array().cloned().unwrap_or_default();
-                let at = str_at(op, &["i"]);
+                let at = str_cow(op, &["i"]);
                 if !at.is_empty() {
                     let Ok(n) = at.parse::<usize>() else {
                         anyhow::bail!("bad splice index");
@@ -344,7 +383,7 @@ fn patch_value(cur: Value, keys: &[Value], kind: &str, op: &Value) -> anyhow::Re
             Ok(Value::Object(map))
         }
         Value::Array(mut arr) => {
-            let Ok(idx) = string_value(Some(key)).parse::<usize>() else {
+            let Ok(idx) = string_value_cow(Some(key)).parse::<usize>() else {
                 anyhow::bail!("bad chat array index");
             };
             if idx >= arr.len() {
@@ -364,22 +403,24 @@ fn patch_value(cur: Value, keys: &[Value], kind: &str, op: &Value) -> anyhow::Re
 }
 
 pub(crate) fn is_dsh_compaction_surface_event(typ: &str, data: &Value) -> bool {
-    let low = typ.trim().to_ascii_lowercase();
-    if low.starts_with("compaction/")
-        || low == "session/compact"
-        || low == "context/compact"
-        || low == "surface/compact"
+    let trimmed = typ.trim();
+    if trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("compaction/"))
+        || trimmed.eq_ignore_ascii_case("session/compact")
+        || trimmed.eq_ignore_ascii_case("context/compact")
+        || trimmed.eq_ignore_ascii_case("surface/compact")
     {
         return true;
     }
     if !data.is_object() {
         return false;
     }
-    let reason = str_at(data, &["reason", "reason.kind", "kind"]).to_ascii_lowercase();
-    if reason == "compaction" || reason == "compact" {
+    let reason = str_cow(data, &["reason", "reason.kind", "kind"]);
+    if reason.eq_ignore_ascii_case("compaction") || reason.eq_ignore_ascii_case("compact") {
         return true;
     }
     let src = val_at(data, &["source", "message.source"]).unwrap_or(&Value::Null);
-    let src_kind = str_at(src, &["kind"]).to_ascii_lowercase();
-    src_kind == "compaction" || src_kind == "compact"
+    let src_kind = str_cow(src, &["kind"]);
+    src_kind.eq_ignore_ascii_case("compaction") || src_kind.eq_ignore_ascii_case("compact")
 }

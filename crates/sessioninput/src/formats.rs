@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -56,8 +57,8 @@ impl Format {
     }
 
     pub fn matches(&self, file: &str) -> bool {
-        let slash = to_slash(file);
-        let trimmed = slash.strip_suffix(".zstd").unwrap_or(&slash);
+        let slash = to_slash_cow(file);
+        let trimmed = slash.strip_suffix(".zstd").unwrap_or(slash.as_ref());
         let trimmed = trimmed.strip_suffix(".zst").unwrap_or(trimmed);
         let base = posix_base(trimmed);
 
@@ -69,7 +70,9 @@ impl Format {
             let sid = posix_base(dir);
             return posix_base(posix_dir(dir)) == "sessions"
                 && valid_cline_id(sid)
-                && base == format!("{sid}.json");
+                && base.len() == sid.len() + 5
+                && base.starts_with(sid)
+                && base.ends_with(".json");
         }
         if self.id == "grok" && base == "summary.json" {
             return grok_session_name_re().is_match(posix_base(posix_dir(trimmed)));
@@ -86,12 +89,10 @@ impl Format {
             let (id, _) = claude_companion(trimmed);
             return !id.is_empty();
         }
-        let parts: Vec<&str> = trimmed.split('/').collect();
         for g in &self.files {
-            let n = g.matches('/').count() + 1;
-            if parts.len() >= n {
-                let candidate = parts[parts.len() - n..].join("/");
-                if path_glob_match(g, &candidate) {
+            let slashes_needed = g.as_bytes().iter().filter(|&&b| b == b'/').count();
+            if let Some(candidate) = last_n_slash_segments(trimmed, slashes_needed + 1) {
+                if path_glob_match(g, candidate) {
                     return true;
                 }
             }
@@ -126,12 +127,41 @@ pub(crate) fn rollout_name_re() -> &'static Regex {
     })
 }
 
-pub(crate) fn to_slash(p: &str) -> String {
-    if std::path::MAIN_SEPARATOR == '/' {
-        p.to_string()
-    } else {
-        p.replace(std::path::MAIN_SEPARATOR, "/")
+#[inline]
+fn last_n_slash_segments(s: &str, n: usize) -> Option<&str> {
+    if n == 0 {
+        return Some("");
     }
+    let bytes = s.as_bytes();
+    let mut slashes = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'/' {
+            slashes += 1;
+            if slashes == n {
+                return Some(&s[i + 1..]);
+            }
+        }
+    }
+    if slashes + 1 == n {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn to_slash_cow(p: &str) -> Cow<'_, str> {
+    if std::path::MAIN_SEPARATOR == '/' || !p.contains(std::path::MAIN_SEPARATOR) {
+        Cow::Borrowed(p)
+    } else {
+        Cow::Owned(p.replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+}
+
+pub(crate) fn to_slash(p: &str) -> String {
+    to_slash_cow(p).into_owned()
 }
 
 pub(crate) fn posix_base(p: &str) -> &str {
@@ -252,8 +282,214 @@ pub(crate) fn claude_companion(path: &str) -> (String, String) {
 
 /// Exact implementation of Go's `path.Match(pattern, name)` where `/` is separator.
 pub(crate) fn path_glob_match(pattern: &str, name: &str) -> bool {
-    glob_match_chars(&pattern.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>())
-        .unwrap_or(false)
+    if pattern.is_ascii() && name.is_ascii() {
+        return glob_match_bytes(pattern.as_bytes(), name.as_bytes()).unwrap_or(false);
+    }
+    glob_match_chars(
+        &pattern.chars().collect::<Vec<_>>(),
+        &name.chars().collect::<Vec<_>>(),
+    )
+    .unwrap_or(false)
+}
+
+fn glob_match_bytes(mut pat: &[u8], mut s: &[u8]) -> Option<bool> {
+    while !pat.is_empty() {
+        let (star, chunk, rest_pat) = scan_glob_chunk_bytes(pat)?;
+        if star && chunk.is_empty() {
+            return Some(!s.contains(&b'/'));
+        }
+        if !star {
+            if let Some(rem) = try_match_chunk_at_start_bytes(chunk, s)? {
+                if rest_pat.is_empty() && !rem.is_empty() {
+                    return Some(false);
+                }
+                s = rem;
+                pat = rest_pat;
+                continue;
+            } else {
+                return Some(false);
+            }
+        }
+        for i in 0..=s.len() {
+            if i > 0 && s[i - 1] == b'/' {
+                break;
+            }
+            if let Some(rem) = try_match_chunk_at_start_bytes(chunk, &s[i..])? {
+                if rest_pat.is_empty() && !rem.is_empty() {
+                    continue;
+                }
+                if glob_match_bytes(rest_pat, rem)? {
+                    return Some(true);
+                }
+            }
+        }
+        return Some(false);
+    }
+    Some(s.is_empty())
+}
+
+fn scan_glob_chunk_bytes(mut pat: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let mut star = false;
+    while !pat.is_empty() && pat[0] == b'*' {
+        pat = &pat[1..];
+        star = true;
+    }
+    let mut in_range = false;
+    let mut i = 0;
+    while i < pat.len() {
+        match pat[i] {
+            b'\\' => {
+                if !in_range && i + 1 < pat.len() {
+                    i += 1;
+                }
+            }
+            b'[' => in_range = true,
+            b']' => in_range = false,
+            b'*' if !in_range => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    Some((star, &pat[..i], &pat[i..]))
+}
+
+fn try_match_chunk_at_start_bytes<'a>(
+    mut chunk: &[u8],
+    mut s: &'a [u8],
+) -> Option<Option<&'a [u8]>> {
+    while !chunk.is_empty() {
+        if s.is_empty() {
+            validate_chunk_syntax_bytes(chunk)?;
+            return Some(None);
+        }
+        match chunk[0] {
+            b'[' => {
+                let c = s[0];
+                s = &s[1..];
+                chunk = &chunk[1..];
+                if chunk.is_empty() {
+                    return None;
+                }
+                let negated = chunk[0] == b'^';
+                if negated {
+                    chunk = &chunk[1..];
+                }
+                let mut matched = false;
+                let mut nrange = 0;
+                loop {
+                    if chunk.is_empty() {
+                        return None;
+                    }
+                    if chunk[0] == b']' && nrange > 0 {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                    let lo = take_escaped_byte(&mut chunk)?;
+                    let mut hi = lo;
+                    if !chunk.is_empty() && chunk[0] == b'-' {
+                        chunk = &chunk[1..];
+                        if chunk.is_empty() {
+                            return None;
+                        }
+                        hi = take_escaped_byte(&mut chunk)?;
+                        if hi < lo {
+                            return None;
+                        }
+                    }
+                    if lo <= c && c <= hi {
+                        matched = true;
+                    }
+                    nrange += 1;
+                }
+                if matched == negated || c == b'/' {
+                    return Some(None);
+                }
+            }
+            b'?' => {
+                if s[0] == b'/' {
+                    return Some(None);
+                }
+                s = &s[1..];
+                chunk = &chunk[1..];
+            }
+            b'\\' => {
+                chunk = &chunk[1..];
+                if chunk.is_empty() {
+                    return None;
+                }
+                if chunk[0] != s[0] {
+                    return Some(None);
+                }
+                s = &s[1..];
+                chunk = &chunk[1..];
+            }
+            ch => {
+                if ch != s[0] {
+                    return Some(None);
+                }
+                s = &s[1..];
+                chunk = &chunk[1..];
+            }
+        }
+    }
+    Some(Some(s))
+}
+
+fn validate_chunk_syntax_bytes(mut chunk: &[u8]) -> Option<()> {
+    while !chunk.is_empty() {
+        match chunk[0] {
+            b'[' => {
+                chunk = &chunk[1..];
+                if !chunk.is_empty() && chunk[0] == b'^' {
+                    chunk = &chunk[1..];
+                }
+                let mut nrange = 0;
+                loop {
+                    if chunk.is_empty() {
+                        return None;
+                    }
+                    if chunk[0] == b']' && nrange > 0 {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                    let lo = take_escaped_byte(&mut chunk)?;
+                    if !chunk.is_empty() && chunk[0] == b'-' {
+                        chunk = &chunk[1..];
+                        let hi = take_escaped_byte(&mut chunk)?;
+                        if hi < lo {
+                            return None;
+                        }
+                    }
+                    nrange += 1;
+                }
+            }
+            b'\\' => {
+                chunk = &chunk[1..];
+                if chunk.is_empty() {
+                    return None;
+                }
+                chunk = &chunk[1..];
+            }
+            _ => chunk = &chunk[1..],
+        }
+    }
+    Some(())
+}
+
+fn take_escaped_byte(chunk: &mut &[u8]) -> Option<u8> {
+    if chunk.is_empty() {
+        return None;
+    }
+    let mut c = chunk[0];
+    *chunk = &chunk[1..];
+    if c == b'\\' {
+        if chunk.is_empty() {
+            return None;
+        }
+        c = chunk[0];
+        *chunk = &chunk[1..];
+    }
+    Some(c)
 }
 
 fn glob_match_chars(mut pat: &[char], mut s: &[char]) -> Option<bool> {
@@ -601,6 +837,11 @@ pub fn format_by_id(id: &str) -> Option<Format> {
     registry().get(id).cloned()
 }
 
+#[inline]
+pub(crate) fn format_ref_by_id(id: &str) -> Option<&'static Format> {
+    registry().get(id)
+}
+
 pub fn parser_version(id: &str, _kind: &str) -> i32 {
     if registry().contains_key(id) {
         3
@@ -611,7 +852,7 @@ pub fn parser_version(id: &str, _kind: &str) -> i32 {
 
 pub fn matches_file(format_id: &str, slash_path: &str) -> bool {
     match registry().get(format_id) {
-        Some(f) => f.matches(&to_slash(slash_path)),
+        Some(f) => f.matches(slash_path),
         None => false,
     }
 }

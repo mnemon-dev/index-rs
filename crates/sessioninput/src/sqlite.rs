@@ -1,15 +1,18 @@
 use std::borrow::Cow;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::DateTime;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use serde::de::IgnoredAny;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::branches::{branches, Assignment, BranchNode};
-use crate::envelopes::user_request;
+use crate::branches::{branches, BranchNode};
+use crate::envelopes::{trim_start_fast, user_request_cow};
 use crate::formats::{go_ext, safe_base};
 use crate::native_paths::claw_id;
 use crate::read_engine::{
@@ -17,7 +20,7 @@ use crate::read_engine::{
 };
 use crate::session::{
     emit, event_time, field, format_utc_rfc3339_nano, list, list_opt, role_of, stamp, stamp_str,
-    str_at, val_at, visible, ReplyPhase,
+    str_cow, val_at, visible, visible_cow, ReplyPhase,
 };
 use crate::sqlite_open::open_sqlite_read_only;
 
@@ -69,13 +72,27 @@ pub(crate) fn format_go_float64_g(fl: f64) -> String {
     format!("{fl}")
 }
 
-fn value_ref_to_bytes(vr: ValueRef<'_>) -> Vec<u8> {
+#[inline]
+fn fill_value_ref_bytes(vr: ValueRef<'_>, out: &mut Vec<u8>) {
+    out.clear();
     match vr {
-        ValueRef::Null => Vec::new(),
-        ValueRef::Integer(n) => n.to_string().into_bytes(),
-        ValueRef::Real(fl) => format_go_float64_g(fl).into_bytes(),
-        ValueRef::Text(b) | ValueRef::Blob(b) => b.to_vec(),
+        ValueRef::Null => {}
+        ValueRef::Integer(n) => {
+            let _ = write!(out, "{n}");
+        }
+        ValueRef::Real(fl) => {
+            out.extend_from_slice(format_go_float64_g(fl).as_bytes());
+        }
+        ValueRef::Text(b) | ValueRef::Blob(b) => {
+            out.extend_from_slice(b);
+        }
     }
+}
+
+fn value_ref_to_bytes(vr: ValueRef<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    fill_value_ref_bytes(vr, &mut out);
+    out
 }
 
 struct ReaderDB<'a, 'conn> {
@@ -125,40 +142,39 @@ impl Scan {
 
 impl<'a, 'conn> ReaderDB<'a, 'conn> {
     fn has(&self, table: &str) -> bool {
-        self.tx
-            .query_row(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
-                [table],
-                |r| r.get::<_, i32>(0),
-            )
-            .is_ok()
+        let Ok(mut stmt) = self
+            .tx
+            .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")
+        else {
+            return false;
+        };
+        stmt.query_row([table], |r| r.get::<_, i32>(0)).is_ok()
     }
 
     fn column(&self, table: &str, name: &str) -> bool {
-        self.tx
-            .query_row(
-                "SELECT 1 FROM pragma_table_info(?1) WHERE name=?2",
-                [table, name],
-                |r| r.get::<_, i32>(0),
-            )
-            .is_ok()
+        let Ok(mut stmt) = self
+            .tx
+            .prepare_cached("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
+        else {
+            return false;
+        };
+        stmt.query_row([table, name], |r| r.get::<_, i32>(0)).is_ok()
     }
 
     fn rows<F>(&mut self, query: &str, mut f: F) -> anyhow::Result<()>
     where
         F: FnMut(&mut Scan, &[DbCell]) -> anyhow::Result<()>,
     {
-        let mut stmt = self.tx.prepare(query)?;
+        let mut stmt = self.tx.prepare_cached(query)?;
         let col_count = stmt.column_count();
+        let mut cells: Vec<DbCell> = (0..col_count).map(|_| DbCell(Vec::new())).collect();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let mut cells = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let bytes = value_ref_to_bytes(row.get_ref(i)?);
-                if bytes.len() > MAX_SNAPSHOT_BYTES {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                fill_value_ref_bytes(row.get_ref(i)?, &mut cell.0);
+                if cell.0.len() > MAX_SNAPSHOT_BYTES {
                     anyhow::bail!("oversize database field");
                 }
-                cells.push(DbCell(bytes));
             }
             f(self.s, &cells)?;
         }
@@ -211,7 +227,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     } else {
                         compressed_json(v[2].as_bytes())?
                     };
-                    if str_at(&x, &["type"]) == "message" {
+                    if str_cow(&x, &["type"]).as_ref() == "message" {
                         let m = field(&x, "message").unwrap_or(&Value::Null);
                         let cid = claw_id(&s.path, &v[0].as_str());
                         let idx = s.stream_idx(&cid);
@@ -219,8 +235,8 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                             s.tr_mut(idx),
                             &x,
                             m,
-                            &str_at(m, &["role"]),
-                            &str_at(&x, &["id"]),
+                            &str_cow(m, &["role"]),
+                            &str_cow(&x, &["id"]),
                             field(m, "content"),
                         );
                     }
@@ -233,14 +249,15 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 } else {
                     "workbench.panel.aichat.view.aichat.chatdata"
                 };
-                let data_opt: Option<Vec<u8>> = match self.tx.query_row(
-                    "SELECT value FROM ItemTable WHERE key=?1",
-                    [key],
-                    |row| Ok(value_ref_to_bytes(row.get_ref(0)?)),
-                ) {
-                    Ok(b) => Some(b),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(e) => return Err(e.into()),
+                let data_opt: Option<Vec<u8>> = {
+                    let mut stmt = self
+                        .tx
+                        .prepare_cached("SELECT value FROM ItemTable WHERE key=?1")?;
+                    match stmt.query_row([key], |row| Ok(value_ref_to_bytes(row.get_ref(0)?))) {
+                        Ok(b) => Some(b),
+                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                        Err(e) => return Err(e.into()),
+                    }
                 };
                 let Some(data) = data_opt else {
                     return Ok(());
@@ -250,19 +267,19 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     return self.s.ide(&v);
                 }
                 for conv in list_opt(field(&v, "list")) {
-                    let idx = self.s.stream_idx(&str_at(conv, &["sessionId"]));
+                    let idx = self.s.stream_idx(&str_cow(conv, &["sessionId"]));
                     let t = self.s.tr_mut(idx);
                     for entry in list_opt(field(conv, "messages")) {
                         let mut body = field(entry, "content");
-                        if visible(body).is_empty() {
+                        if visible_cow(body).is_empty() {
                             body = field(entry, "agentTaskContent.content");
                         }
                         emit(
                             t,
                             entry,
                             entry,
-                            &str_at(entry, &["role"]),
-                            &str_at(entry, &["id", "turnIndex"]),
+                            &str_cow(entry, &["role"]),
+                            &str_cow(entry, &["id", "turnIndex"]),
                             body,
                         );
                     }
@@ -282,7 +299,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                     let ex_id = v[1].as_str();
                     let ts = stamp_str(&v[3].as_str());
                     for entry in list_opt(Some(&x)) {
-                        let body = str_at(entry, &["Query.text"]);
+                        let body = str_cow(entry, &["Query.text"]);
                         if !body.is_empty() {
                             t.say(&ex_id, "user", &body, &ts);
                         }
@@ -333,12 +350,12 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 if role.is_empty() {
                     return Ok(());
                 }
-                let mut body = v[4].as_str().into_owned();
+                let mut body = v[4].as_str();
                 if trim_go_space_bytes(v[4].as_bytes()).starts_with(b"[") {
                     if let Ok(parsed) = decode_bytes(v[4].as_bytes()) {
                         let parts = list_opt(Some(&parsed));
-                        if !parts.is_empty() && !str_at(&parts[0], &["type"]).is_empty() {
-                            body = visible(Some(&parsed));
+                        if !parts.is_empty() && !str_cow(&parts[0], &["type"]).is_empty() {
+                            body = Cow::Owned(visible(Some(&parsed)));
                         }
                     }
                 }
@@ -347,12 +364,17 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 let is_final = (f_str.is_empty() || f_str == "stop" || f_str == "end_turn")
                     && (c_str.is_empty() || c_str == "null" || c_str == "[]");
                 let idx = s.stream_idx(&v[0].as_str());
-                s.tr_mut(idx).public(
+                let phase = if is_final {
+                    ReplyPhase::Unmarked
+                } else {
+                    ReplyPhase::Intermediate
+                };
+                s.tr_mut(idx).publish_cow(
                     &v[1].as_str(),
                     role,
-                    &body,
+                    body,
                     &stamp_str(&v[3].as_str()),
-                    is_final,
+                    phase,
                 );
                 Ok(())
             });
@@ -372,38 +394,38 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 return Ok(());
             }
             let x = decode_bytes(v[4].as_bytes())?;
-            let body = match id.as_str() {
+            let body: Cow<'_, str> = match id.as_str() {
                 "crush" => {
                     let mut a = Vec::new();
                     for p in list_opt(Some(&x)) {
-                        if str_at(p, &["type"]) == "text" {
-                            a.push(str_at(p, &["data.text"]));
+                        if str_cow(p, &["type"]).as_ref() == "text" {
+                            a.push(str_cow(p, &["data.text"]));
                         }
                     }
-                    a.join("\n")
+                    Cow::Owned(a.join("\n"))
                 }
                 "shelley" => {
                     let mut a = Vec::new();
                     for p in list_opt(field(&x, "Content")) {
-                        if str_at(p, &["Type"]) == "2" {
-                            a.push(str_at(p, &["Text"]));
+                        if str_cow(p, &["Type"]).as_ref() == "2" {
+                            a.push(str_cow(p, &["Text"]));
                         }
                     }
-                    a.join("\n")
+                    Cow::Owned(a.join("\n"))
                 }
                 "omnigent" => {
-                    role = role_of(&str_at(&x, &["role"]));
-                    visible(field(&x, "content"))
+                    role = role_of(&str_cow(&x, &["role"]));
+                    visible_cow(field(&x, "content"))
                 }
-                _ => visible(Some(&x)),
+                _ => visible_cow(Some(&x)),
             };
             let idx = s.stream_idx(&v[0].as_str());
-            s.tr_mut(idx).public(
+            s.tr_mut(idx).publish_cow(
                 &v[1].as_str(),
                 role,
-                &body,
+                body,
                 &stamp_str(&v[3].as_str()),
-                true,
+                ReplyPhase::Unmarked,
             );
             Ok(())
         })
@@ -418,23 +440,164 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             })?;
         }
         if self.has("session_message") {
+            #[derive(Deserialize)]
+            struct FastOcTime {
+                #[serde(default)]
+                completed: Option<IgnoredAny>,
+            }
+            #[derive(Deserialize)]
+            struct FastOcPartObj<'a> {
+                #[serde(rename = "type", default, borrow)]
+                typ: Option<Cow<'a, str>>,
+                #[serde(default, borrow)]
+                kind: Option<Cow<'a, str>>,
+                #[serde(default, borrow)]
+                text: Option<Cow<'a, str>>,
+                #[serde(default)]
+                thought: bool,
+                #[serde(default)]
+                hidden: bool,
+                #[serde(default)]
+                synthetic: bool,
+                #[serde(rename = "functionCall", default)]
+                function_call: Option<IgnoredAny>,
+                #[serde(rename = "functionResponse", default)]
+                function_response: Option<IgnoredAny>,
+            }
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum FastOcPart<'a> {
+                Str(#[serde(borrow)] Cow<'a, str>),
+                Obj(#[serde(borrow)] FastOcPartObj<'a>),
+            }
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum FastOcContent<'a> {
+                Str(#[serde(borrow)] Cow<'a, str>),
+                Parts(#[serde(borrow)] Vec<FastOcPart<'a>>),
+            }
+            #[derive(Deserialize)]
+            struct FastOcData<'a> {
+                #[serde(default, borrow)]
+                finish: Option<Cow<'a, str>>,
+                #[serde(default)]
+                time: Option<FastOcTime>,
+                #[serde(default, borrow)]
+                content: Option<FastOcContent<'a>>,
+            }
+
             return self.rows(
                 "SELECT session_id,id,type,time_created,data FROM session_message ORDER BY session_id,seq",
                 |s, v| {
-                    let x = decode_bytes(v[4].as_bytes())?;
                     let typ = v[2].as_str();
+                    if let Ok(raw_str) = std::str::from_utf8(v[4].as_bytes()) {
+                        if let Ok(fast) = serde_json::from_str::<FastOcData<'_>>(raw_str) {
+                            let completed_ok = fast.time.and_then(|t| t.completed).is_some();
+                            if typ == "assistant" && !completed_ok {
+                                return Ok(());
+                            }
+                            if let Some(fc) = fast.content {
+                                let mut fallback = false;
+                                let vis = match fc {
+                                    FastOcContent::Str(st) => st,
+                                    FastOcContent::Parts(parts) => {
+                                        let mut first: Option<Cow<'_, str>> = None;
+                                        let mut multi: Option<String> = None;
+                                        for item in parts {
+                                            let piece = match item {
+                                                FastOcPart::Str(st) => st,
+                                                FastOcPart::Obj(obj) => {
+                                                    if obj.thought
+                                                        || obj.hidden
+                                                        || obj.synthetic
+                                                        || obj.function_call.is_some()
+                                                        || obj.function_response.is_some()
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let k = obj
+                                                        .typ
+                                                        .as_deref()
+                                                        .filter(|x| !x.is_empty())
+                                                        .or(obj.kind.as_deref())
+                                                        .unwrap_or("");
+                                                    match k {
+                                                        "" | "text" | "input_text"
+                                                        | "output_text" | "Text" | "markdown"
+                                                        | "text/plain" => match obj.text {
+                                                            Some(t_val) if !t_val.is_empty() => {
+                                                                t_val
+                                                            }
+                                                            _ => {
+                                                                fallback = true;
+                                                                break;
+                                                            }
+                                                        },
+                                                        _ => continue,
+                                                    }
+                                                }
+                                            };
+                                            if let Some(buf) = &mut multi {
+                                                buf.push('\n');
+                                                buf.push_str(&piece);
+                                            } else if let Some(prev) = first.take() {
+                                                let mut buf = String::with_capacity(
+                                                    prev.len() + 1 + piece.len() + 32,
+                                                );
+                                                buf.push_str(&prev);
+                                                buf.push('\n');
+                                                buf.push_str(&piece);
+                                                multi = Some(buf);
+                                            } else {
+                                                first = Some(piece);
+                                            }
+                                        }
+                                        if let Some(buf) = multi {
+                                            Cow::Owned(buf)
+                                        } else {
+                                            first.unwrap_or(Cow::Borrowed(""))
+                                        }
+                                    }
+                                };
+                                if !fallback {
+                                    let idx = s.stream_idx(&v[0].as_str());
+                                    let is_final = fast.finish.as_deref() != Some("tool-calls");
+                                    let phase = if is_final {
+                                        ReplyPhase::Unmarked
+                                    } else {
+                                        ReplyPhase::Intermediate
+                                    };
+                                    s.tr_mut(idx).publish_cow(
+                                        &v[1].as_str(),
+                                        role_of(&typ),
+                                        vis,
+                                        &stamp_str(&v[3].as_str()),
+                                        phase,
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    let x = decode_bytes(v[4].as_bytes())?;
                     if typ == "assistant"
                         && field(&x, "time.completed").is_none_or(|c| c.is_null())
                     {
                         return Ok(());
                     }
                     let idx = s.stream_idx(&v[0].as_str());
-                    s.tr_mut(idx).public(
+                    let is_final = str_cow(&x, &["finish"]).as_ref() != "tool-calls";
+                    let phase = if is_final {
+                        ReplyPhase::Unmarked
+                    } else {
+                        ReplyPhase::Intermediate
+                    };
+                    s.tr_mut(idx).publish_cow(
                         &v[1].as_str(),
                         role_of(&typ),
-                        &visible(val_at(&x, &["content", "text"])),
+                        visible_cow(val_at(&x, &["content", "text"])),
                         &stamp_str(&v[3].as_str()),
-                        str_at(&x, &["finish"]) != "tool-calls",
+                        phase,
                     );
                     Ok(())
                 },
@@ -483,8 +646,8 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                             t,
                             m,
                             m,
-                            &str_at(m, &["role"]),
-                            &str_at(m, &["id"]),
+                            &str_cow(m, &["role"]),
+                            &str_cow(m, &["id"]),
                             val_at(m, &["raw_content.Text", "content"]),
                         );
                     }
@@ -492,33 +655,30 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                         t.say(
                             "",
                             "user",
-                            &str_at(e, &["user.content.Prompt.prompt"]),
+                            &str_cow(e, &["user.content.Prompt.prompt"]),
                             &stamp(field(e, "user.timestamp")),
                         );
                         t.public(
-                            &str_at(e, &["assistant.Response.message_id"]),
+                            &str_cow(e, &["assistant.Response.message_id"]),
                             "assistant",
-                            &str_at(e, &["assistant.Response.content"]),
+                            &str_cow(e, &["assistant.Response.content"]),
                             &stamp(field(e, "request_metadata.stream_end_timestamp_ms")),
                             true,
                         );
                     }
                     "zed" => {
-                        for role in ["User", "Agent"] {
+                        for (content_key, id_key, role) in [
+                            ("User.content", "User.id", "user"),
+                            ("Agent.content", "Agent.id", "assistant"),
+                        ] {
                             let mut a = Vec::new();
-                            for p in list_opt(field(e, &format!("{role}.content"))) {
-                                let txt = str_at(p, &["Text"]);
+                            for p in list_opt(field(e, content_key)) {
+                                let txt = str_cow(p, &["Text"]);
                                 if !txt.is_empty() {
                                     a.push(txt);
                                 }
                             }
-                            t.public(
-                                &str_at(e, &[&format!("{role}.id")]),
-                                role_of(role),
-                                &a.join("\n"),
-                                "",
-                                true,
-                            );
+                            t.public(&str_cow(e, &[id_key]), role, &a.join("\n"), "", true);
                         }
                     }
                     _ => {}
@@ -530,17 +690,23 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
 
     fn cursor(&mut self) -> anyhow::Result<()> {
         // Go modernc.org/sqlite builds with SQLITE_LIKE_DOESNT_MATCH_BLOBS, so BLOB keys are excluded.
-        let mut stmt = self.tx.prepare(
+        let mut stmt = self.tx.prepare_cached(
             "SELECT key,value FROM cursorDiskKV WHERE typeof(key) != 'blob' AND key LIKE 'composerData:%' ORDER BY key",
         )?;
+        let mut bubble_stmt = self
+            .tx
+            .prepare_cached("SELECT value FROM cursorDiskKV WHERE key=?1")?;
+        let mut key_bytes = Vec::new();
+        let mut raw = Vec::new();
+        let mut bubble_buf = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let key_bytes = value_ref_to_bytes(row.get_ref(0)?);
+            fill_value_ref_bytes(row.get_ref(0)?, &mut key_bytes);
             if key_bytes.len() > MAX_SNAPSHOT_BYTES {
                 anyhow::bail!("oversize database field");
             }
             let key = String::from_utf8_lossy(&key_bytes);
-            let raw = value_ref_to_bytes(row.get_ref(1)?);
+            fill_value_ref_bytes(row.get_ref(1)?, &mut raw);
             if raw.len() > MAX_SNAPSHOT_BYTES {
                 anyhow::bail!("oversize database field");
             }
@@ -548,25 +714,24 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             let sid = key.strip_prefix("composerData:").unwrap_or(&key);
             let idx = self.s.stream_idx(sid);
             for b in list_opt(field(&x, "conversation")) {
-                emit_cursor_bubble(self.s.tr_mut(idx), b, &str_at(b, &["bubbleId"]));
+                emit_cursor_bubble(self.s.tr_mut(idx), b, &str_cow(b, &["bubbleId"]));
             }
             for h in list_opt(field(&x, "fullConversationHeadersOnly")) {
-                let bid = str_at(h, &["bubbleId"]);
+                let bid = str_cow(h, &["bubbleId"]);
                 let bkey = format!("bubbleId:{sid}:{bid}");
-                let bubble_raw: Option<Vec<u8>> = match self.tx.query_row(
-                    "SELECT value FROM cursorDiskKV WHERE key=?1",
-                    [bkey],
-                    |r| Ok(value_ref_to_bytes(r.get_ref(0)?)),
-                ) {
-                    Ok(v) => Some(v),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                let has_bubble = match bubble_stmt.query_row([bkey], |r| {
+                    fill_value_ref_bytes(r.get_ref(0)?, &mut bubble_buf);
+                    Ok(())
+                }) {
+                    Ok(()) => true,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => false,
                     Err(e) => return Err(e.into()),
                 };
-                if let Some(br) = bubble_raw {
-                    if br.len() > MAX_SNAPSHOT_BYTES {
+                if has_bubble {
+                    if bubble_buf.len() > MAX_SNAPSHOT_BYTES {
                         anyhow::bail!("oversize database field");
                     }
-                    let obj = decode_bytes(&br)?;
+                    let obj = decode_bytes(&bubble_buf)?;
                     emit_cursor_bubble(self.s.tr_mut(idx), &obj, &bid);
                 }
             }
@@ -600,7 +765,7 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 }
             }
             let idx = s.stream_idx(&sid);
-            let role = role_of(&str_at(&x, &["role", "source"]));
+            let role = role_of(&str_cow(&x, &["role", "source"]));
             if v[4].as_str() == "0" {
                 s.tr_mut(idx).retract(&v[1].as_str(), role);
                 return Ok(());
@@ -669,10 +834,10 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 }
                 let created_at = antigravity_created_at(metadata, b);
                 let t = s.tr_mut(idx);
-                t.say_phase(
+                t.say_phase_cow(
                     &v[0].as_str(),
                     role,
-                    &user_request(txt_str),
+                    user_request_cow(txt_str),
                     &created_at,
                     phase,
                 );
@@ -685,39 +850,66 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
     }
 
     fn piebald(&mut self) -> anyhow::Result<()> {
+        struct PiebaldRow {
+            key: String,
+            parent: String,
+            enabled: bool,
+            role: &'static str,
+            completed: bool,
+            created_at: String,
+            content: String,
+        }
         let mut cur_chat = String::new();
-        let mut graph: Vec<BranchNode> = Vec::new();
-        let mut batch_rows: Vec<Vec<DbCell>> = Vec::new();
+        let mut batch_rows: Vec<PiebaldRow> = Vec::new();
 
         let flush =
-            |s: &mut Scan, chat: &str, graph: &[BranchNode], rows: &[Vec<DbCell>]| -> anyhow::Result<()> {
+            |s: &mut Scan, chat: &str, rows: &[PiebaldRow]| -> anyhow::Result<()> {
                 if rows.is_empty() {
                     return Ok(());
                 }
-                let plan = match branches(chat, graph, false)? {
-                    Some(p) => p,
-                    None => (0..rows.len())
-                        .map(|i| Assignment {
-                            idx: i,
-                            owner: chat.to_string(),
-                            parent: String::new(),
-                        })
-                        .collect(),
-                };
-                for a in plan {
-                    let v = &rows[a.idx];
-                    let idx = s.stream_idx(&a.owner);
+                let graph: Vec<BranchNode<'_>> = rows
+                    .iter()
+                    .map(|r| BranchNode {
+                        key: r.key.as_str(),
+                        parent: r.parent.as_str(),
+                        user: false,
+                        channel: false,
+                        enabled: r.enabled,
+                    })
+                    .collect();
+                if let Some(plan) = branches(chat, &graph, false)? {
+                    let mut owner_indices: Vec<Option<usize>> = vec![None; plan.owners.len()];
+                    for (row_idx, slot) in plan.assignments {
+                        let slot_idx = slot as usize;
+                        if slot_idx == 0 {
+                            continue;
+                        }
+                        let idx = match owner_indices[slot_idx] {
+                            Some(i) => i,
+                            None => {
+                                let spec = &plan.owners[slot_idx];
+                                let i = s.stream_idx(&spec.owner);
+                                let t = s.tr_mut(i);
+                                t.identified = true;
+                                t.link(&spec.parent, "fork");
+                                owner_indices[slot_idx] = Some(i);
+                                i
+                            }
+                        };
+                        let r = &rows[row_idx];
+                        if r.completed && (r.enabled || slot_idx != 1) {
+                            s.tr_mut(idx)
+                                .public(&r.key, r.role, &r.content, &r.created_at, true);
+                        }
+                    }
+                } else {
+                    let idx = s.stream_idx(chat);
                     let t = s.tr_mut(idx);
                     t.identified = true;
-                    t.link(&a.parent, "fork");
-                    if v[5].as_str() == "completed" && (graph[a.idx].enabled || a.owner != chat) {
-                        t.public(
-                            &v[1].as_str(),
-                            role_of(&v[4].as_str()),
-                            &v[7].as_str(),
-                            &stamp_str(&v[6].as_str()),
-                            true,
-                        );
+                    for r in rows {
+                        if r.completed && r.enabled {
+                            t.public(&r.key, r.role, &r.content, &r.created_at, true);
+                        }
                     }
                 }
                 Ok(())
@@ -734,22 +926,22 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
         self.rows(q, |s, v| {
             let c0 = v[0].as_str();
             if c0 != cur_chat {
-                flush(s, &cur_chat, &graph, &batch_rows)?;
+                flush(s, &cur_chat, &batch_rows)?;
                 cur_chat = c0.into_owned();
-                graph.clear();
                 batch_rows.clear();
             }
-            graph.push(BranchNode {
+            batch_rows.push(PiebaldRow {
                 key: v[1].as_str().into_owned(),
                 parent: v[2].as_str().into_owned(),
-                user: false,
-                channel: false,
                 enabled: v[3].as_str() == "1",
+                role: role_of(&v[4].as_str()),
+                completed: v[5].as_str() == "completed",
+                created_at: stamp_str(&v[6].as_str()),
+                content: v[7].as_str().into_owned(),
             });
-            batch_rows.push(v.to_vec());
             Ok(())
         })?;
-        flush(self.s, &cur_chat, &graph, &batch_rows)
+        flush(self.s, &cur_chat, &batch_rows)
     }
 
     fn freebuff_desktop(&mut self) -> anyhow::Result<()> {
@@ -776,26 +968,29 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
                 let parts = decode_bytes(v[3].as_bytes())?;
                 let mut texts = Vec::new();
                 for item in list_opt(Some(&parts)) {
-                    let kind = str_at(item, &["kind", "type"]).to_ascii_lowercase();
-                    if matches!(
-                        kind.as_str(),
-                        "" | "text" | "user_text" | "assistant_text" | "markdown"
-                    ) {
-                        let body = str_at(item, &["text", "content"]).trim().to_string();
+                    let kind = str_cow(item, &["kind", "type"]);
+                    if kind.is_empty()
+                        || kind.eq_ignore_ascii_case("text")
+                        || kind.eq_ignore_ascii_case("user_text")
+                        || kind.eq_ignore_ascii_case("assistant_text")
+                        || kind.eq_ignore_ascii_case("markdown")
+                    {
+                        let body_cow = str_cow(item, &["text", "content"]);
+                        let body = body_cow.trim();
                         if !body.is_empty() {
-                            texts.push(body);
+                            texts.push(body.to_string());
                         }
                     }
                 }
                 let body = texts.join("\n");
                 if !body.is_empty() {
                     let idx = s.stream_idx(&v[0].as_str());
-                    s.tr_mut(idx).public(
+                    s.tr_mut(idx).publish_cow(
                         &v[1].as_str(),
                         role,
-                        &body,
+                        Cow::Owned(body),
                         &stamp_str(&v[4].as_str()),
-                        true,
+                        ReplyPhase::Unmarked,
                     );
                 }
                 Ok(())
@@ -846,56 +1041,61 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
             if raw_bytes.is_empty() {
                 return Ok(());
             }
-            let mut body = String::from_utf8_lossy(raw_bytes).into_owned();
+            let mut body: Cow<'_, str> = String::from_utf8_lossy(raw_bytes);
             if raw_bytes.starts_with(b"{") || raw_bytes.starts_with(b"[") {
                 if let Ok(parsed) = decode_bytes(raw_bytes) {
                     if parsed.is_object() {
                         if role.is_empty() {
-                            role = role_of(&str_at(&parsed, &["role", "sender"]));
+                            role = role_of(&str_cow(&parsed, &["role", "sender"]));
                         }
                         let parts = list_opt(val_at(&parsed, &["parts", "content"]));
                         if !parts.is_empty() {
                             let mut texts = Vec::new();
                             for p in parts {
-                                let typ = str_at(p, &["type", "kind"]).to_ascii_lowercase();
-                                if typ.is_empty() || typ == "text" {
-                                    let txt = str_at(p, &["text", "content"]).trim().to_string();
+                                let typ = str_cow(p, &["type", "kind"]);
+                                if typ.is_empty() || typ.eq_ignore_ascii_case("text") {
+                                    let txt_cow = str_cow(p, &["text", "content"]);
+                                    let txt = txt_cow.trim();
                                     if !txt.is_empty() {
-                                        texts.push(txt);
+                                        texts.push(txt.to_string());
                                     }
                                 }
                             }
-                            body = texts.join("\n");
+                            body = Cow::Owned(texts.join("\n"));
                         } else {
-                            body = visible(val_at(&parsed, &["content", "text", "message"]));
+                            body = Cow::Owned(visible(val_at(
+                                &parsed,
+                                &["content", "text", "message"],
+                            )));
                         }
                     } else if let Some(arr) = list(&parsed) {
                         if !arr.is_empty() {
                             let mut texts = Vec::new();
                             for p in arr {
-                                let typ = str_at(p, &["type", "kind"]).to_ascii_lowercase();
-                                if typ.is_empty() || typ == "text" {
-                                    let txt = str_at(p, &["text", "content"]).trim().to_string();
+                                let typ = str_cow(p, &["type", "kind"]);
+                                if typ.is_empty() || typ.eq_ignore_ascii_case("text") {
+                                    let txt_cow = str_cow(p, &["text", "content"]);
+                                    let txt = txt_cow.trim();
                                     if !txt.is_empty() {
-                                        texts.push(txt);
+                                        texts.push(txt.to_string());
                                     }
                                 }
                             }
-                            body = texts.join("\n");
+                            body = Cow::Owned(texts.join("\n"));
                         }
                     }
                 }
             }
-            if role.is_empty() || body.trim().is_empty() {
+            if role.is_empty() || trim_start_fast(&body).is_empty() {
                 return Ok(());
             }
             let idx = s.stream_idx(&v[0].as_str());
-            s.tr_mut(idx).public(
+            s.tr_mut(idx).publish_cow(
                 &v[1].as_str(),
                 role,
-                &body,
+                body,
                 &stamp_str(&v[3].as_str()),
-                true,
+                ReplyPhase::Unmarked,
             );
             Ok(())
         })
@@ -903,13 +1103,13 @@ impl<'a, 'conn> ReaderDB<'a, 'conn> {
 }
 
 fn emit_cursor_bubble(t: &mut crate::session::Transcript, o: &Value, id: &str) {
-    let role = match str_at(o, &["type"]).as_str() {
+    let role = match str_cow(o, &["type"]).as_ref() {
         "1" => "user",
         "2" => "assistant",
         _ => "",
     };
     let is_final = field(o, "toolFormerData").is_none_or(|v| v.is_null());
-    t.public(id, role, &str_at(o, &["text"]), &event_time(o), is_final);
+    t.public(id, role, &str_cow(o, &["text"]), &event_time(o), is_final);
 }
 
 fn consume_varint(b: &[u8]) -> Option<(u64, usize)> {

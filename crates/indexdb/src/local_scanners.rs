@@ -1821,19 +1821,27 @@ struct ExistingLocalDoc {
     meta: String,
 }
 
+struct PendingLocalDocFile {
+    path_buf: std::path::PathBuf,
+    path_str: String,
+    mime_type: &'static str,
+    scanner: LocalScanner,
+    size: i64,
+    mtime_ns: i64,
+    prev_sha: Option<String>,
+    refresh: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn walk_local_directory(
+fn collect_local_directory_candidates(
     root_dir: &Path,
     cur_dir: &Path,
-    device_id: &str,
-    store_id: &str,
-    ws_key: &str,
     allowed_ext: Option<&HashSet<String>>,
     existing: &HashMap<String, ExistingLocalDoc>,
     vlm_active: bool,
     local_fallback_active: bool,
     seen_paths: &mut HashSet<String>,
-    docs: &mut Vec<DocumentInput>,
+    pending: &mut Vec<PendingLocalDocFile>,
 ) {
     if cur_dir == root_dir {
         let Ok(meta) = fs::symlink_metadata(cur_dir) else {
@@ -1865,18 +1873,15 @@ fn walk_local_directory(
             {
                 continue;
             }
-            walk_local_directory(
+            collect_local_directory_candidates(
                 root_dir,
                 &p_buf,
-                device_id,
-                store_id,
-                ws_key,
                 allowed_ext,
                 existing,
                 vlm_active,
                 local_fallback_active,
                 seen_paths,
-                docs,
+                pending,
             );
             continue;
         }
@@ -1927,41 +1932,56 @@ fn walk_local_directory(
             }
         }
 
-        let Ok(raw) = fs::read(&p_buf) else {
-            continue;
-        };
-        let sha = bytes_sha256_16(&raw);
-        if let Some(prev) = prev_opt {
-            if !refresh && prev.sha == sha {
-                continue;
-            }
-        }
-
-        let Ok((title, tags_text, provider, secs)) = scanner.extract(&p, mime_type, &raw) else {
-            continue;
-        };
-        if secs.is_empty() {
-            continue;
-        }
-
-        docs.push(DocumentInput {
-            device_id: device_id.to_string(),
-            store_id: store_id.to_string(),
-            store_kind: "markdown_dir".to_string(),
-            path: p.clone(),
-            uri: file_path_to_uri(&p),
-            mime: mime_type.to_string(),
-            provider,
-            title,
-            tags_text,
-            workspace_key: ws_key.to_string(),
-            content_sha256: sha,
+        pending.push(PendingLocalDocFile {
+            path_buf: p_buf,
+            path_str: p,
+            mime_type,
+            scanner,
+            size: size as i64,
             mtime_ns,
-            size_bytes: size as i64,
-            sections: secs,
-            ..Default::default()
+            prev_sha: prev_opt.map(|pr| pr.sha.clone()),
+            refresh,
         });
     }
+}
+
+fn extract_one_local_doc(
+    cand: &PendingLocalDocFile,
+    device_id: &str,
+    store_id: &str,
+    ws_key: &str,
+) -> Option<DocumentInput> {
+    let raw = fs::read(&cand.path_buf).ok()?;
+    let sha = bytes_sha256_16(&raw);
+    if let Some(ref prev_sha) = cand.prev_sha {
+        if !cand.refresh && prev_sha == &sha {
+            return None;
+        }
+    }
+    let (title, tags_text, provider, secs) = cand
+        .scanner
+        .extract(&cand.path_str, cand.mime_type, &raw)
+        .ok()?;
+    if secs.is_empty() {
+        return None;
+    }
+    Some(DocumentInput {
+        device_id: device_id.to_string(),
+        store_id: store_id.to_string(),
+        store_kind: "markdown_dir".to_string(),
+        path: cand.path_str.clone(),
+        uri: file_path_to_uri(&cand.path_str),
+        mime: cand.mime_type.to_string(),
+        provider,
+        title,
+        tags_text,
+        workspace_key: ws_key.to_string(),
+        content_sha256: sha,
+        mtime_ns: cand.mtime_ns,
+        size_bytes: cand.size,
+        sections: secs,
+        ..Default::default()
+    })
 }
 
 fn is_safe_read_only_select_sql(q: &str) -> bool {
@@ -2440,7 +2460,7 @@ impl Store {
         let mut existing: HashMap<String, ExistingLocalDoc> = HashMap::new();
         {
             let conn = self.db.lock();
-            if let Ok(mut stmt) = conn.prepare(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT d.doc_id,d.path,d.mtime_ns,d.size_bytes,d.content_sha256,d.provider,CASE WHEN d.mime LIKE 'image/%' OR d.mime='application/pdf' THEN COALESCE((SELECT sec.meta_json FROM idx_doc_sections sec WHERE sec.doc_id=d.doc_id ORDER BY sec.ordinal ASC LIMIT 1),'') ELSE '' END FROM idx_docs d WHERE d.device_id=?1 AND d.store_id=?2 AND d.status='active'",
             ) {
                 if let Ok(mut rows) = stmt.query(params![device_id, store_id]) {
@@ -2483,22 +2503,64 @@ impl Store {
         let vlm_active = !vlm_url.is_empty() && !vlm_model.is_empty();
         let local_fallback_active = local_ocr_fallback_enabled();
 
-        let mut seen_paths: HashSet<String> = HashSet::new();
-        let mut docs: Vec<DocumentInput> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(existing.len().max(16));
+        let mut pending: Vec<PendingLocalDocFile> = Vec::new();
         let root_path = Path::new(&root_dir);
-        walk_local_directory(
+        collect_local_directory_candidates(
             root_path,
             root_path,
-            &device_id,
-            &store_id,
-            &ws_key,
             allowed_ext.as_ref(),
             &existing,
             vlm_active,
             local_fallback_active,
             &mut seen_paths,
-            &mut docs,
+            &mut pending,
         );
+
+        let mut docs: Vec<DocumentInput> = Vec::with_capacity(pending.len());
+        if pending.len() <= 2 {
+            for cand in &pending {
+                if let Some(d) = extract_one_local_doc(cand, &device_id, &store_id, &ws_key) {
+                    docs.push(d);
+                }
+            }
+        } else {
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+            const DOC_WINDOW: usize = 32;
+            for chunk in pending.chunks(DOC_WINDOW) {
+                let n_chunk = chunk.len();
+                let workers = max_workers.min(n_chunk);
+                let mut slots: Vec<Option<DocumentInput>> = (0..n_chunk).map(|_| None).collect();
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slots_mu = parking_lot::Mutex::new(&mut slots);
+                let dev_ref = device_id.as_str();
+                let st_ref = store_id.as_str();
+                let ws_ref = ws_key.as_str();
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let idx_ref = &next_idx;
+                        let out_ref = &slots_mu;
+                        s.spawn(move || loop {
+                            let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= n_chunk {
+                                break;
+                            }
+                            if let Some(doc) =
+                                extract_one_local_doc(&chunk[i], dev_ref, st_ref, ws_ref)
+                            {
+                                out_ref.lock()[i] = Some(doc);
+                            }
+                        });
+                    }
+                });
+                for item in slots.into_iter().flatten() {
+                    docs.push(item);
+                }
+            }
+        }
 
         let mut missing_by_sha: HashMap<String, Vec<String>> = HashMap::new();
         for (old_path, prev) in &existing {

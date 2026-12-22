@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -14,6 +15,7 @@ const FEAT_PASSPORT_KW: u16 = 1 << 8;
 const FEAT_LICENSE_KW: u16 = 1 << 9;
 const FEAT_CARD: u16 = 1 << 10;
 const FEAT_PHONE: u16 = 1 << 11;
+const FEAT_NUL: u16 = 1 << 12;
 
 fn card_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -21,7 +23,7 @@ fn card_re() -> &'static Regex {
 }
 fn ssn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?-u:\b([0-9]{3})-([0-9]{2})-([0-9]{4})\b)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?-u:\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b)").unwrap())
 }
 fn iban_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -117,74 +119,329 @@ fn has_password_value_byte(s: &str) -> bool {
     false
 }
 
+const TAG_NONE: u8 = 0;
+const TAG_DIGIT: u8 = 1;
+const TAG_UPPER: u8 = 2;
+const TAG_HYPHEN: u8 = 3;
+const TAG_AT: u8 = 4;
+const TAG_COLON: u8 = 5;
+const TAG_EQ: u8 = 6;
+const TAG_SYM: u8 = 7;
+const TAG_UNDERSCORE: u8 = 8;
+const TAG_LOWER_P: u8 = 9;
+const TAG_LOWER_I: u8 = 10;
+const TAG_LOWER_A: u8 = 11;
+const TAG_LOWER_L: u8 = 12;
+const TAG_UTF8_C5: u8 = 13;
+const TAG_UTF8_E2: u8 = 14;
+const TAG_NUL: u8 = 15;
+
+const BYTE_TAG: [u8; 256] = {
+    let mut t = [TAG_NONE; 256];
+    t[0] = TAG_NUL;
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = TAG_DIGIT;
+        b += 1;
+    }
+    let mut u = b'A';
+    while u <= b'Z' {
+        t[u as usize] = TAG_UPPER;
+        u += 1;
+    }
+    t[b'-' as usize] = TAG_HYPHEN;
+    t[b'@' as usize] = TAG_AT;
+    t[b':' as usize] = TAG_COLON;
+    t[b'=' as usize] = TAG_EQ;
+    t[b'!' as usize] = TAG_SYM;
+    t[b'#' as usize] = TAG_SYM;
+    t[b'$' as usize] = TAG_SYM;
+    t[b'%' as usize] = TAG_SYM;
+    t[b'^' as usize] = TAG_SYM;
+    t[b'&' as usize] = TAG_SYM;
+    t[b'*' as usize] = TAG_SYM;
+    t[b'+' as usize] = TAG_SYM;
+    t[b'?' as usize] = TAG_SYM;
+    t[b'~' as usize] = TAG_SYM;
+    t[b'_' as usize] = TAG_UNDERSCORE;
+    t[b'p' as usize] = TAG_LOWER_P;
+    t[b'i' as usize] = TAG_LOWER_I;
+    t[b'a' as usize] = TAG_LOWER_A;
+    t[b'l' as usize] = TAG_LOWER_L;
+    t[0xC5] = TAG_UTF8_C5;
+    t[0xE2] = TAG_UTF8_E2;
+    t
+};
+
+#[inline]
+fn is_id_val_cont_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b >= 0x80
+}
+
+#[inline]
+fn check_kw_after_alnum_rule(text: &[u8], after_pos: usize, n: usize, min_direct_run: usize) -> bool {
+    if after_pos >= n {
+        return false;
+    }
+    let c = text[after_pos];
+    if matches!(c, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b':' | b'=' | b'#') {
+        return true;
+    }
+    if (c | 0x20) == b'i'
+        && after_pos + 1 < n
+        && ((text[after_pos + 1] | 0x20) == b's' || text[after_pos + 1] == 0xC5)
+    {
+        return true;
+    }
+    if (c.is_ascii_alphanumeric() || c == 0xC5 || c == 0xE2) && after_pos + min_direct_run <= n {
+        for &b in &text[after_pos + 1..after_pos + min_direct_run] {
+            if !is_id_val_cont_byte(b) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn check_kw_after_digit_rule(text: &[u8], after_pos: usize, n: usize) -> bool {
+    if after_pos >= n {
+        return false;
+    }
+    let c = text[after_pos];
+    if matches!(
+        c,
+        b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b':' | b'=' | b'#' | b'0'..=b'9'
+    ) {
+        return true;
+    }
+    (c | 0x20) == b'i'
+        && after_pos + 1 < n
+        && ((text[after_pos + 1] | 0x20) == b's' || text[after_pos + 1] == 0xC5)
+}
+
+#[inline]
+fn scan_pass_or_passport_kw(text: &[u8], i: usize, n: usize) -> u16 {
+    let mut f = 0u16;
+    if i == 0 || !is_word_byte(text[i - 1]) {
+        if i + 8 <= n
+            && (text[i + 1] | 0x20) == b'i'
+            && (text[i + 2] | 0x20) == b'n'
+            && (!is_word_byte(text[i + 3]) || (text[i + 3] | 0x20) == b'i')
+        {
+            f |= FEAT_PASS_KW;
+        }
+        if i + 11 <= n
+            && (text[i + 1] | 0x20) == b'a'
+            && (text[i + 2] | 0x20) == b's'
+            && (text[i + 3] | 0x20) == b's'
+        {
+            let c4 = text[i + 4] | 0x20;
+            if c4 == b'w' || c4 == b'c' {
+                f |= FEAT_PASS_KW;
+            } else if c4 == b'p'
+                && i + 14 <= n
+                && (text[i + 5] | 0x20) == b'o'
+                && (text[i + 6] | 0x20) == b'r'
+                && (text[i + 7] | 0x20) == b't'
+                && check_kw_after_alnum_rule(text, i + 8, n, 6)
+            {
+                f |= FEAT_PASSPORT_KW;
+            }
+        }
+    }
+    f
+}
+
+#[inline]
+fn scan_account_kw(text: &[u8], i: usize, n: usize) -> u16 {
+    if (i == 0 || !is_word_byte(text[i - 1]))
+        && i + 12 <= n
+        && (text[i + 1] | 0x20) == b'c'
+        && (text[i + 2] | 0x20) == b'c'
+    {
+        let c3 = text[i + 3] | 0x20;
+        if c3 == b't' && check_kw_after_digit_rule(text, i + 4, n) {
+            return FEAT_ACCOUNT_KW;
+        }
+        if c3 == b'o'
+            && i + 15 <= n
+            && (text[i + 4] | 0x20) == b'u'
+            && (text[i + 5] | 0x20) == b'n'
+            && (text[i + 6] | 0x20) == b't'
+            && check_kw_after_digit_rule(text, i + 7, n)
+        {
+            return FEAT_ACCOUNT_KW;
+        }
+    }
+    0
+}
+
+#[inline]
+fn scan_license_kw(text: &[u8], i: usize, n: usize) -> u16 {
+    if (i == 0 || !is_word_byte(text[i - 1]))
+        && i + 12 <= n
+        && (text[i + 1] | 0x20) == b'i'
+        && (text[i + 2] | 0x20) == b'c'
+        && (text[i + 3] | 0x20) == b'e'
+        && (text[i + 4] | 0x20) == b'n'
+        && ((text[i + 5] | 0x20) == b'c' || (text[i + 5] | 0x20) == b's')
+        && (text[i + 6] | 0x20) == b'e'
+        && check_kw_after_alnum_rule(text, i + 7, n, 5)
+    {
+        FEAT_LICENSE_KW
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn check_phone_at_sep2(text: &[u8], i: usize, n: usize) -> bool {
+    i >= 7
+        && i + 4 < n
+        && is_phone_sep_byte(text[i - 4])
+        && is_digit_byte(text[i - 1])
+        && is_digit_byte(text[i - 2])
+        && is_digit_byte(text[i - 3])
+        && is_digit_byte(text[i + 1])
+        && is_digit_byte(text[i + 2])
+        && is_digit_byte(text[i + 3])
+        && is_digit_byte(text[i + 4])
+        && (text[i - 5] == b')' || is_digit_byte(text[i - 5]))
+}
+
 fn scan_mask_features(src: &str) -> (u16, usize) {
     let text = src.as_bytes();
     let n = text.len();
     if n < 6 {
-        return (0, 0);
+        let flags = if text.contains(&0) { FEAT_NUL } else { 0 };
+        return (flags, 0);
     }
     let mut flags = 0u16;
     let mut digits = 0usize;
     let mut card_run = 0usize;
-    for i in 0..n {
+    let mut last_digit_idx = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        while i + 8 <= n {
+            if (BYTE_TAG[text[i] as usize]
+                | BYTE_TAG[text[i + 1] as usize]
+                | BYTE_TAG[text[i + 2] as usize]
+                | BYTE_TAG[text[i + 3] as usize]
+                | BYTE_TAG[text[i + 4] as usize]
+                | BYTE_TAG[text[i + 5] as usize]
+                | BYTE_TAG[text[i + 6] as usize]
+                | BYTE_TAG[text[i + 7] as usize])
+                == 0
+            {
+                i += 8;
+            } else {
+                break;
+            }
+        }
+        if i >= n {
+            break;
+        }
         let b = text[i];
-        if b.is_ascii_digit() {
+        let tag = BYTE_TAG[b as usize];
+        if tag == TAG_NONE {
+            i += 1;
+            continue;
+        }
+        if tag == TAG_DIGIT {
             digits += 1;
             flags |= FEAT_PASS_VAL;
-            card_run += 1;
+            if card_run > 0
+                && (i == last_digit_idx + 1
+                    || (i == last_digit_idx + 2 && (text[i - 1] == b' ' || text[i - 1] == b'-')))
+            {
+                card_run += 1;
+            } else {
+                card_run = 1;
+            }
+            last_digit_idx = i;
             if card_run >= 13 {
                 flags |= FEAT_CARD;
             }
-            continue;
-        }
-        if card_run > 0 && (b == b' ' || b == b'-') && i + 1 < n && is_digit_byte(text[i + 1]) {
-            // keep card_run
-        } else {
-            card_run = 0;
-        }
-        if b >= 0x80 {
-            if (b == 0xC5 && i + 1 < n && text[i + 1] == 0xBF)
-                || (b == 0xE2 && i + 2 < n && text[i + 1] == 0x84 && text[i + 2] == 0xAA)
-            {
-                flags |= FEAT_PASS_KW
-                    | FEAT_PASS_SEP
-                    | FEAT_ACCOUNT_KW
-                    | FEAT_PASSPORT_KW
-                    | FEAT_LICENSE_KW;
+            if i >= 8 && is_phone_sep_byte(text[i - 1]) && check_phone_at_sep2(text, i - 1, n) {
+                flags |= FEAT_PHONE;
             }
+            i += 1;
             continue;
         }
-        if b.is_ascii_uppercase()
-            && i + 15 <= n
-            && text[i + 1].is_ascii_uppercase()
-            && is_digit_byte(text[i + 2])
-            && is_digit_byte(text[i + 3])
-            && (i == 0 || !is_word_byte(text[i - 1]))
-        {
-            flags |= FEAT_IBAN;
-        }
-        match b {
-            b' ' | b'.' => {
-                if i >= 7
-                    && i + 4 < n
-                    && is_phone_sep_byte(text[i - 4])
-                    && is_digit_byte(text[i - 1])
-                    && is_digit_byte(text[i - 2])
-                    && is_digit_byte(text[i - 3])
-                    && is_digit_byte(text[i + 1])
+        match tag {
+            TAG_NUL => {
+                flags |= FEAT_NUL;
+            }
+            TAG_UPPER => {
+                if i + 15 <= n
+                    && text[i + 1].is_ascii_uppercase()
                     && is_digit_byte(text[i + 2])
                     && is_digit_byte(text[i + 3])
-                    && is_digit_byte(text[i + 4])
-                    && (text[i - 5] == b')' || is_digit_byte(text[i - 5]))
+                    && (text[i + 4] == b' '
+                        || text[i + 4].is_ascii_uppercase()
+                        || is_digit_byte(text[i + 4]))
+                    && (i == 0 || !is_word_byte(text[i - 1]))
                 {
-                    flags |= FEAT_PHONE;
+                    flags |= FEAT_IBAN;
+                }
+                match b {
+                    b'A' => {
+                        if i + 20 <= n
+                            && text[i + 1] == b'K'
+                            && text[i + 2] == b'I'
+                            && text[i + 3] == b'A'
+                            && (i == 0 || !is_word_byte(text[i - 1]))
+                        {
+                            flags |= FEAT_SECRET;
+                        }
+                        flags |= scan_account_kw(text, i, n);
+                    }
+                    b'J' => {
+                        if i >= 2
+                            && i + 30 <= n
+                            && text[i - 2] == b'e'
+                            && text[i - 1] == b'y'
+                            && (i == 2 || !is_word_byte(text[i - 3]))
+                        {
+                            flags |= FEAT_SECRET;
+                        }
+                    }
+                    b'P' => flags |= scan_pass_or_passport_kw(text, i, n),
+                    b'I' => {
+                        if i + 1 < n && (text[i + 1] | 0x20) == b's' {
+                            flags |= FEAT_PASS_SEP;
+                        }
+                    }
+                    b'L' => flags |= scan_license_kw(text, i, n),
+                    _ => {}
                 }
             }
-            b'-' => {
+            TAG_HYPHEN => {
                 flags |= FEAT_PASS_VAL;
+                if i >= 2
+                    && i + 21 <= n
+                    && text[i - 2] == b's'
+                    && text[i - 1] == b'k'
+                    && (i == 2 || !is_word_byte(text[i - 3]))
+                {
+                    flags |= FEAT_SECRET;
+                }
+                if i >= 4
+                    && i + 13 <= n
+                    && text[i - 4] == b'x'
+                    && text[i - 3] == b'o'
+                    && text[i - 2] == b'x'
+                    && matches!(text[i - 1], b'a' | b'b' | b'p' | b'r' | b's')
+                    && (i == 4 || !is_word_byte(text[i - 5]))
+                {
+                    flags |= FEAT_SECRET;
+                }
                 if i >= 3
                     && i + 7 < n
                     && text[i + 3] == b'-'
+                    && text[i - 3] != b'9'
                     && is_digit_byte(text[i - 3])
                     && is_digit_byte(text[i - 2])
                     && is_digit_byte(text[i - 1])
@@ -194,28 +451,20 @@ fn scan_mask_features(src: &str) -> (u16, usize) {
                     && is_digit_byte(text[i + 5])
                     && is_digit_byte(text[i + 6])
                     && is_digit_byte(text[i + 7])
+                    && (i == 3 || !is_word_byte(text[i - 4]))
+                    && (i + 8 == n || !is_word_byte(text[i + 8]))
+                    && &text[i - 3..i] != b"000"
+                    && &text[i - 3..i] != b"666"
+                    && &text[i + 1..i + 3] != b"00"
+                    && &text[i + 4..i + 8] != b"0000"
                 {
                     flags |= FEAT_SSN;
-                }
-                if i >= 7
-                    && i + 4 < n
-                    && is_phone_sep_byte(text[i - 4])
-                    && is_digit_byte(text[i - 1])
-                    && is_digit_byte(text[i - 2])
-                    && is_digit_byte(text[i - 3])
-                    && is_digit_byte(text[i + 1])
-                    && is_digit_byte(text[i + 2])
-                    && is_digit_byte(text[i + 3])
-                    && is_digit_byte(text[i + 4])
-                    && (text[i - 5] == b')' || is_digit_byte(text[i - 5]))
-                {
-                    flags |= FEAT_PHONE;
                 }
                 if i + 27 <= n && &text[i + 1..i + 11] == b"----BEGIN " {
                     flags |= FEAT_SECRET;
                 }
             }
-            b'@' => {
+            TAG_AT => {
                 flags |= FEAT_PASS_VAL;
                 if i >= 1
                     && i + 4 < n
@@ -225,116 +474,88 @@ fn scan_mask_features(src: &str) -> (u16, usize) {
                     flags |= FEAT_EMAIL;
                 }
             }
-            b':' => flags |= FEAT_PASS_SEP,
-            b'=' => flags |= FEAT_PASS_SEP | FEAT_PASS_VAL,
-            b'!' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'+' | b'?' | b'~' => {
-                flags |= FEAT_PASS_VAL;
-            }
-            b's' => {
-                if i + 23 <= n
-                    && text[i + 1] == b'k'
-                    && text[i + 2] == b'-'
-                    && (i == 0 || !is_word_byte(text[i - 1]))
+            TAG_COLON => flags |= FEAT_PASS_SEP,
+            TAG_EQ => flags |= FEAT_PASS_SEP | FEAT_PASS_VAL,
+            TAG_SYM => flags |= FEAT_PASS_VAL,
+            TAG_UNDERSCORE => {
+                if i >= 3
+                    && i + 37 <= n
+                    && text[i - 3] == b'g'
+                    && text[i - 2] == b'h'
+                    && matches!(text[i - 1], b'p' | b'o' | b'u' | b's' | b'r')
+                    && (i == 3 || !is_word_byte(text[i - 4]))
                 {
                     flags |= FEAT_SECRET;
                 }
             }
-            b'g' => {
-                if i + 40 <= n
-                    && text[i + 1] == b'h'
-                    && text[i + 3] == b'_'
-                    && (i == 0 || !is_word_byte(text[i - 1]))
-                    && matches!(text[i + 2], b'p' | b'o' | b'u' | b's' | b'r')
-                {
-                    flags |= FEAT_SECRET;
-                }
-            }
-            b'x' => {
-                if i + 17 <= n
-                    && text[i + 1] == b'o'
-                    && text[i + 2] == b'x'
-                    && text[i + 4] == b'-'
-                    && (i == 0 || !is_word_byte(text[i - 1]))
-                    && matches!(text[i + 3], b'a' | b'b' | b'p' | b'r' | b's')
-                {
-                    flags |= FEAT_SECRET;
-                }
-            }
-            b'e' => {
-                if i + 32 <= n
-                    && text[i + 1] == b'y'
-                    && text[i + 2] == b'J'
-                    && (i == 0 || !is_word_byte(text[i - 1]))
-                {
-                    flags |= FEAT_SECRET;
-                }
-            }
-            b'p' | b'P' => {
-                if i == 0 || !is_word_byte(text[i - 1]) {
-                    if i + 8 <= n && (text[i + 1] | 0x20) == b'i' && (text[i + 2] | 0x20) == b'n' {
-                        flags |= FEAT_PASS_KW;
-                    }
-                    if i + 11 <= n
-                        && (text[i + 1] | 0x20) == b'a'
-                        && (text[i + 2] | 0x20) == b's'
-                        && (text[i + 3] | 0x20) == b's'
-                    {
-                        flags |= FEAT_PASS_KW;
-                        if i + 14 <= n
-                            && (text[i + 4] | 0x20) == b'p'
-                            && (text[i + 5] | 0x20) == b'o'
-                            && (text[i + 6] | 0x20) == b'r'
-                            && (text[i + 7] | 0x20) == b't'
-                        {
-                            flags |= FEAT_PASSPORT_KW;
-                        }
-                    }
-                }
-            }
-            b'i' | b'I' => {
+            TAG_LOWER_P => flags |= scan_pass_or_passport_kw(text, i, n),
+            TAG_LOWER_I => {
                 if i + 1 < n && (text[i + 1] | 0x20) == b's' {
                     flags |= FEAT_PASS_SEP;
                 }
             }
-            b'a' | b'A' => {
-                if b == b'A'
-                    && i + 20 <= n
-                    && text[i + 1] == b'K'
-                    && text[i + 2] == b'I'
-                    && text[i + 3] == b'A'
-                    && (i == 0 || !is_word_byte(text[i - 1]))
-                {
-                    flags |= FEAT_SECRET;
-                }
-                if (i == 0 || !is_word_byte(text[i - 1]))
-                    && i + 12 <= n
-                    && (text[i + 1] | 0x20) == b'c'
-                    && (text[i + 2] | 0x20) == b'c'
-                    && ((text[i + 3] | 0x20) == b't' || (text[i + 3] | 0x20) == b'o')
-                {
-                    flags |= FEAT_ACCOUNT_KW;
+            TAG_LOWER_A => flags |= scan_account_kw(text, i, n),
+            TAG_LOWER_L => flags |= scan_license_kw(text, i, n),
+            TAG_UTF8_C5 => {
+                if i + 1 < n && text[i + 1] == 0xBF {
+                    flags |= FEAT_PASS_KW
+                        | FEAT_PASS_SEP
+                        | FEAT_ACCOUNT_KW
+                        | FEAT_PASSPORT_KW
+                        | FEAT_LICENSE_KW;
                 }
             }
-            b'l' | b'L' => {
-                if (i == 0 || !is_word_byte(text[i - 1]))
-                    && i + 12 <= n
-                    && (text[i + 1] | 0x20) == b'i'
-                    && (text[i + 2] | 0x20) == b'c'
-                    && (text[i + 3] | 0x20) == b'e'
-                    && (text[i + 4] | 0x20) == b'n'
-                    && ((text[i + 5] | 0x20) == b'c' || (text[i + 5] | 0x20) == b's')
-                    && (text[i + 6] | 0x20) == b'e'
-                {
-                    flags |= FEAT_LICENSE_KW;
+            TAG_UTF8_E2 => {
+                if i + 2 < n && text[i + 1] == 0x84 && text[i + 2] == 0xAA {
+                    flags |= FEAT_PASS_KW
+                        | FEAT_PASS_SEP
+                        | FEAT_ACCOUNT_KW
+                        | FEAT_PASSPORT_KW
+                        | FEAT_LICENSE_KW;
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     (flags, digits)
 }
 
-fn replace_submatches<F>(text: &str, re: &Regex, mut f: F) -> String
+fn replace_matches_cow<'a, F>(text: Cow<'a, str>, re: &Regex, mut f: F) -> Cow<'a, str>
+where
+    F: FnMut(&str, &mut String) -> bool,
+{
+    let mut out = String::new();
+    let mut changed = false;
+    let mut last = 0usize;
+    let mut tmp = String::new();
+    {
+        let s = text.as_ref();
+        for m0 in re.find_iter(s) {
+            tmp.clear();
+            if !f(m0.as_str(), &mut tmp) {
+                continue;
+            }
+            if !changed {
+                out.reserve(s.len());
+                changed = true;
+            }
+            out.push_str(&s[last..m0.start()]);
+            out.push_str(&tmp);
+            last = m0.end();
+        }
+        if changed {
+            out.push_str(&s[last..]);
+        }
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        text
+    }
+}
+
+fn replace_submatches_cow<'a, F>(text: Cow<'a, str>, re: &Regex, mut f: F) -> Cow<'a, str>
 where
     F: FnMut(&regex::Captures<'_>, &mut String) -> bool,
 {
@@ -342,25 +563,41 @@ where
     let mut changed = false;
     let mut last = 0usize;
     let mut tmp = String::new();
-    for caps in re.captures_iter(text) {
-        let m0 = caps.get(0).unwrap();
-        tmp.clear();
-        if !f(&caps, &mut tmp) {
-            continue;
+    {
+        let s = text.as_ref();
+        for caps in re.captures_iter(s) {
+            let m0 = caps.get(0).unwrap();
+            tmp.clear();
+            if !f(&caps, &mut tmp) {
+                continue;
+            }
+            if !changed {
+                out.reserve(s.len());
+                changed = true;
+            }
+            out.push_str(&s[last..m0.start()]);
+            out.push_str(&tmp);
+            last = m0.end();
         }
-        if !changed {
-            out.reserve(text.len());
-            changed = true;
+        if changed {
+            out.push_str(&s[last..]);
         }
-        out.push_str(&text[last..m0.start()]);
-        out.push_str(&tmp);
-        last = m0.end();
     }
-    if !changed {
-        return text.to_string();
+    if changed {
+        Cow::Owned(out)
+    } else {
+        text
     }
-    out.push_str(&text[last..]);
-    out
+}
+
+fn replace_regex_all_cow<'a>(text: Cow<'a, str>, re: &Regex, rep: &str) -> Cow<'a, str> {
+    match text {
+        Cow::Borrowed(s) => re.replace_all(s, rep),
+        Cow::Owned(s) => match re.replace_all(&s, rep) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(replaced) => Cow::Owned(replaced),
+        },
+    }
 }
 
 fn compact_last4_with_digit(s: &str) -> Option<[u8; 4]> {
@@ -388,8 +625,8 @@ fn compact_last4_with_digit(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-fn mask_id_rule(text: &str, kind: &str, re: &Regex) -> String {
-    replace_submatches(text, re, |caps, sb| {
+fn mask_id_rule_cow<'a>(text: Cow<'a, str>, kind: &str, re: &Regex) -> Cow<'a, str> {
+    replace_submatches_cow(text, re, |caps, sb| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let mut val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         if val.ends_with('-') {
@@ -411,10 +648,9 @@ fn mask_id_rule(text: &str, kind: &str, re: &Regex) -> String {
     })
 }
 
-pub(crate) fn mask_sensitive(input: &str) -> String {
-    let (flags, digits) = scan_mask_features(input);
+fn apply_mask_rules_cow(input: &str, flags: u16, digits: usize) -> Cow<'_, str> {
     if flags == 0 {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     const PASS_MASK: u16 = FEAT_PASS_KW | FEAT_PASS_SEP | FEAT_PASS_VAL;
     let run_secret = flags & FEAT_SECRET != 0;
@@ -438,14 +674,14 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         && !run_card
         && !run_phone
     {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
-    let mut text = input.to_string();
+    let mut text = Cow::Borrowed(input);
     if run_secret {
-        text = secret_re().replace_all(&text, "[secret]").into_owned();
+        text = replace_regex_all_cow(text, secret_re(), "[secret]");
     }
     if run_pass {
-        text = replace_submatches(&text, password_re(), |caps, sb| {
+        text = replace_submatches_cow(text, password_re(), |caps, sb| {
             let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             if !has_password_value_byte(val) {
                 return false;
@@ -457,8 +693,7 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         });
     }
     if run_iban {
-        text = replace_submatches(&text, iban_re(), |caps, sb| {
-            let m = caps.get(0).unwrap().as_str();
+        text = replace_matches_cow(text, iban_re(), |m, sb| {
             let mut buf = [0u8; 36];
             let mut n = 0usize;
             for &b in m.as_bytes() {
@@ -481,10 +716,10 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         });
     }
     if run_ssn {
-        text = replace_submatches(&text, ssn_re(), |caps, sb| {
-            let area = caps.get(1).unwrap().as_str();
-            let group = caps.get(2).unwrap().as_str();
-            let serial = caps.get(3).unwrap().as_str();
+        text = replace_matches_cow(text, ssn_re(), |m, sb| {
+            let area = &m[0..3];
+            let group = &m[4..6];
+            let serial = &m[7..11];
             if area == "000"
                 || area == "666"
                 || area.starts_with('9')
@@ -500,20 +735,19 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         });
     }
     if run_email {
-        text = email_re().replace_all(&text, "[email]").into_owned();
+        text = replace_regex_all_cow(text, email_re(), "[email]");
     }
     if run_acct {
-        text = mask_id_rule(&text, "account", account_re());
+        text = mask_id_rule_cow(text, "account", account_re());
     }
     if run_passp {
-        text = mask_id_rule(&text, "passport", passport_re());
+        text = mask_id_rule_cow(text, "passport", passport_re());
     }
     if run_lic {
-        text = mask_id_rule(&text, "license", license_re());
+        text = mask_id_rule_cow(text, "license", license_re());
     }
     if run_card {
-        text = replace_submatches(&text, card_re(), |caps, sb| {
-            let m = caps.get(0).unwrap().as_str();
+        text = replace_matches_cow(text, card_re(), |m, sb| {
             let mut digits_buf = [0u8; 20];
             let mut n = 0usize;
             let mut saw_space = false;
@@ -541,8 +775,8 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         });
     }
     if run_phone {
-        text = replace_submatches(&text, phone_re(), |caps, sb| {
-            let m = caps.get(0).unwrap().as_str().as_bytes();
+        text = replace_matches_cow(text, phone_re(), |m_str, sb| {
+            let m = m_str.as_bytes();
             let mut last4 = [0u8; 4];
             let mut pos = 4usize;
             for &b in m.iter().rev() {
@@ -564,6 +798,30 @@ pub(crate) fn mask_sensitive(input: &str) -> String {
         });
     }
     text
+}
+
+pub(crate) fn mask_sensitive_cow(input: &str) -> Cow<'_, str> {
+    let (flags, digits) = scan_mask_features(input);
+    apply_mask_rules_cow(input, flags & !FEAT_NUL, digits)
+}
+
+pub(crate) fn indexed_text_single_pass_cow(input: &str) -> Cow<'_, str> {
+    let (flags, digits) = scan_mask_features(input);
+    if flags & FEAT_NUL != 0 {
+        let replaced = input.replace('\0', "\u{fffd}");
+        let (rflags, rdigits) = scan_mask_features(&replaced);
+        match apply_mask_rules_cow(&replaced, rflags & !FEAT_NUL, rdigits) {
+            Cow::Borrowed(_) => Cow::Owned(replaced),
+            Cow::Owned(masked) => Cow::Owned(masked),
+        }
+    } else {
+        apply_mask_rules_cow(input, flags, digits)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mask_sensitive(input: &str) -> String {
+    mask_sensitive_cow(input).into_owned()
 }
 
 pub(crate) fn luhn_valid_bytes(digits: &[u8]) -> bool {

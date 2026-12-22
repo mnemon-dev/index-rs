@@ -19,10 +19,12 @@ pub(crate) mod surface;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -170,7 +172,7 @@ pub struct Inventory {
 /// Restricts ancestry checks to files explicitly selected in the same scan.
 #[derive(Debug, Clone, Default)]
 pub struct RolloutSet {
-    pub(crate) files: HashMap<String, Vec<String>>,
+    pub(crate) files: Arc<HashMap<String, Vec<String>>>,
 }
 
 impl RolloutSet {
@@ -180,7 +182,7 @@ impl RolloutSet {
 }
 
 pub fn new_rollout_set<S: AsRef<str>>(paths: &[S]) -> RolloutSet {
-    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    let mut files: HashMap<String, Vec<String>> = HashMap::with_capacity(paths.len());
     let re = formats::rollout_name_re();
     for p in paths {
         let path = p.as_ref();
@@ -202,7 +204,9 @@ pub fn new_rollout_set<S: AsRef<str>>(paths: &[S]) -> RolloutSet {
             }
         }
     }
-    RolloutSet { files }
+    RolloutSet {
+        files: Arc::new(files),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,19 +226,21 @@ pub struct OffsetReadResult {
     pub fell_back_full: bool,
 }
 
+#[inline]
+pub fn indexed_message_text_cow(text: &str) -> Cow<'_, str> {
+    mask::indexed_text_single_pass_cow(text)
+}
+
 pub fn indexed_message_text(text: &str) -> String {
-    if text.contains('\0') {
-        mask::mask_sensitive(&text.replace('\0', "\u{fffd}"))
-    } else {
-        mask::mask_sensitive(text)
-    }
+    indexed_message_text_cow(text).into_owned()
 }
 
 pub fn is_assistant_tool_frame(text: &str) -> bool {
-    let trimmed = text.trim();
-    if !trimmed.starts_with("[external_agent_tool_") {
+    let lead = envelopes::trim_start_fast(text);
+    if !lead.starts_with("[external_agent_tool_") {
         return false;
     }
+    let trimmed = lead.trim_end();
     let Some((header, rest)) = trimmed.split_once(']') else {
         return false;
     };

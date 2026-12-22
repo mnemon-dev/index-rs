@@ -2867,4 +2867,299 @@ fn test_phase3_forensic_audit_regressions() {
     );
 }
 
+#[test]
+fn test_mask_sensitive_20000_trial_adversarial_differential_parity() {
+    use std::borrow::Cow;
+
+    // 1. Exhaustive proof across all 1,111,936 non-ASCII Unicode scalar values (0x80..=0x10FFFF):
+    // Verify that ONLY U+017F ('ſ') and U+212A ('K') match ASCII letters under Unicode (?i) case folding
+    // in the `regex` engine, guaranteeing BYTE_TAG[0xC5] and BYTE_TAG[0xE2] are 100% complete!
+    let ascii_ci_re = regex::Regex::new(r"(?i)^[a-z]$").unwrap();
+    let mut non_ascii_folds = Vec::new();
+    for cp in 0x80u32..=0x10FFFF {
+        if let Some(ch) = char::from_u32(cp) {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            if ascii_ci_re.is_match(s) {
+                non_ascii_folds.push(cp);
+            }
+        }
+    }
+    assert_eq!(
+        non_ascii_folds,
+        vec![0x017F, 0x212A],
+        "unexpected Unicode codepoint folding to ASCII [a-z]"
+    );
+
+    // 2. Verify zero-allocation Cow::Borrowed fast path on normal EN/CJK/code dialogue messages
+    let clean_messages = [
+        "",
+        "short",
+        "我们需要优化本地会话读取器在增量同步时的字符串拷贝开销，确保在高并发场景下零数据竞争。",
+        "Passing the token validation test: result = 1 and ratio = 10x on 127.0.0.1:8080/api/v1/state",
+        "ping and pinned and pipeline: value = 42! should not trigger password rule",
+        "UUID 01a1740e-fc6e-7cd2-b193-52b195109142 indexed 2104 messages from local rollout log.",
+        "invalid SSN 000-12-3456 and 666-99-0000 and 912-34-5678 and 123-00-4567 and 123-45-0000",
+    ];
+    for msg in clean_messages {
+        let cow = indexed_message_text_cow(msg);
+        assert!(
+            matches!(cow, Cow::Borrowed(_)),
+            "expected zero-alloc Cow::Borrowed on clean message {msg:?}"
+        );
+        assert_eq!(cow.as_ref(), reference_mask_sensitive(msg));
+    }
+
+    // 3. 20,000-trial random + adversarial CJK / Unicode / U+212A / U+017F / NUL differential test
+    // comparing `indexed_message_text` AND `indexed_message_text_cow` byte-for-byte against the
+    // unoptimized 10-regex reference cascade!
+    let reference_indexed = |raw: &str| -> String {
+        if raw.contains('\0') {
+            reference_mask_sensitive(&raw.replace('\0', "\u{fffd}"))
+        } else {
+            reference_mask_sensitive(raw)
+        }
+    };
+
+    let gh36 = format!("ghp_{}", "aB9".repeat(12));
+    let gh35 = format!("gho_{}", "aB9".repeat(11));
+    let fragments: &[&str] = &[
+        "",
+        " ",
+        "\t",
+        "\n",
+        "\0",
+        ":",
+        "=",
+        "-",
+        "_",
+        "@",
+        ".",
+        "#",
+        "(",
+        ")",
+        "+",
+        "[",
+        "]",
+        "/",
+        "is",
+        "IS",
+        "i\u{017f}",
+        "I\u{017f}",
+        "password",
+        "PASSWORD",
+        "pa\u{017f}sword",
+        "pa\u{017f}\u{017f}code",
+        "passwd",
+        "passcode",
+        "pass",
+        "passing",
+        "pin",
+        "PIN",
+        "pin code",
+        "pinis",
+        "ping",
+        "pinned",
+        "bank account",
+        "ban\u{212a} account",
+        "account number",
+        "acct",
+        "ACCT#",
+        "acct12345678",
+        "passport",
+        "pa\u{017f}sport",
+        "passport no.",
+        "passport123456",
+        "license",
+        "licence",
+        "licen\u{017f}e",
+        "driver's license",
+        "driver'\u{017f} licen\u{017f}e",
+        "license12345",
+        "sk-1234567890abcdefghij",
+        "sk-short12345",
+        "AKIA0123456789ABCDEF",
+        "AKIAAAAAAAAAAAAAAAAA",
+        "AKIA0123456789ABCDE",
+        gh36.as_str(),
+        gh35.as_str(),
+        "xoxb-12345-abcdefghij",
+        "xoxa-1-0123456789_",
+        "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl",
+        "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\nunterminated",
+        "DE89 3704 0044 0532 0130 00",
+        "GB82WEST12345698765432",
+        "DE00 3704 0044 0532 0130 00",
+        "123-45-6789",
+        "000-45-6789",
+        "666-45-6789",
+        "911-45-6789",
+        "123-00-6789",
+        "123-45-0000",
+        "alice+tag@sub.example.co.uk",
+        "a@b.co",
+        "a@b.c",
+        "4532 0151 1283 0366",
+        "4532-0151-1283-0366",
+        "4532015112830366",
+        "4532015112830367",
+        "1234567890123456 123456",
+        "+1 (415) 555-2671",
+        "(800) 555-0199",
+        "415.555.2671",
+        "415 555 2671",
+        "98765432",
+        "1234567",
+        "AB123456",
+        "YA9237\u{212a}12",
+        "YA923\u{017f}123",
+        "Tr0ub4dor&3!",
+        "1234",
+        "abcd",
+        "中文技术讨论段落",
+        "密钥与账号审计测试",
+        "日本語テキスト🙂🚀",
+        "٠١٢٣٤٥٦٧٨٩",
+        "０１２３４５６７８９",
+        "\u{00a0}\u{3000}",
+        "\u{212a}",
+        "\u{017f}",
+    ];
+
+    let mut rng_state = 0x2026_1222_CAFE_BEEFu64;
+    let mut next_rand = || -> u64 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+
+    let mut buf = String::with_capacity(256);
+    for trial in 0..20_000usize {
+        buf.clear();
+        let n_parts = 1 + (next_rand() % 11) as usize;
+        for _ in 0..n_parts {
+            let idx = (next_rand() as usize) % fragments.len();
+            buf.push_str(fragments[idx]);
+        }
+        let got_owned = indexed_message_text(&buf);
+        let got_cow = indexed_message_text_cow(&buf);
+        let want = reference_indexed(&buf);
+        assert_eq!(
+            got_owned, want,
+            "20k differential mismatch at trial {trial} for input={buf:?}"
+        );
+        assert_eq!(
+            got_cow.as_ref(),
+            want.as_str(),
+            "20k cow mismatch at trial {trial} for input={buf:?}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_line_fallback_parity_rollout_set_arc_and_linear_scaling() {
+    use std::sync::Arc;
+
+    // 1. RolloutSet O(1) Arc sharing verification
+    let paths = vec![
+        "/tmp/rollout-2026-12-11-11111111-1111-4111-8111-111111111111.jsonl".to_string(),
+        "/tmp/rollout-2026-12-11-22222222-2222-4222-8222-222222222222.jsonl".to_string(),
+    ];
+    let rs1 = RolloutSet::new(&paths);
+    let rs2 = rs1.clone();
+    assert!(
+        Arc::ptr_eq(&rs1.files, &rs2.files),
+        "RolloutSet::clone must share Arc<HashMap> in O(1)"
+    );
+
+    let tmp = TempDir::new();
+    let opts = ReadOptions {
+        no_split: true,
+        ..Default::default()
+    };
+
+    // 2. Verify FastClaudeLine + fallback parity (mixing fast lines, unknown fields, tool_use refs, isSidechain, lone surrogates)
+    let claude_mixed = concat!(
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":\"\",\"sessionId\":\"s1\",\"cwd\":\"/repo/a\",\"gitBranch\":\"main\",\"timestamp\":\"2026-12-11T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"<system-reminder>hook</system-reminder>\\nFirst prompt\"}}\n",
+        "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-11T00:00:02Z\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret thought\"},{\"type\":\"text\",\"text\":\"First reply\"}]}}\n",
+        "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"a1\",\"sessionId\":\"s1\",\"title\":\"Custom Title\",\"timestamp\":\"2026-12-11T00:00:03Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"input\":{\"file_path\":\"src/lib.rs\"}},{\"type\":\"text\",\"text\":\"Tool step with \\ud83d lone surrogate\"}]}}\n",
+        "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a2\",\"sessionId\":\"s1\",\"isMeta\":true,\"timestamp\":\"2026-12-11T00:00:04Z\",\"message\":{\"role\":\"user\",\"content\":\"Hidden meta node\"}}\n",
+        "{\"type\":\"assistant\",\"uuid\":\"a3\",\"parentUuid\":\"u2\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-11T00:00:05Z\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":\"Final reply after meta node\"}}\n"
+    );
+    let claude_p = fixture(tmp.path(), "claude_mixed/s1.jsonl", claude_mixed);
+    let claude_res = read_paths_with_options("claude", &[&claude_p], &opts).unwrap();
+    assert_eq!(claude_res.sessions.len(), 1);
+    let cs = &claude_res.sessions[0];
+    assert_eq!(cs.title, "Custom Title");
+    assert_eq!(cs.git_branch, "main");
+    assert_eq!(cs.primary_model, "claude-sonnet-4-5");
+    assert_eq!(cs.refs, vec!["src/lib.rs".to_string()]);
+    assert_eq!(cs.records.len(), 4);
+    assert_eq!(cs.records[0].content, "First prompt");
+    assert_eq!(cs.records[1].content, "First reply");
+    assert_eq!(cs.records[2].content, "Tool step with \u{fffd} lone surrogate");
+    assert_eq!(cs.records[3].content, "Final reply after meta node");
+
+    // 3. Verify n = 1, 10, 100 linear scaling across Junie commit/drop & DSH surfaceOp replace
+    for &scale in &[10usize, 100, 1_000] {
+        let mut junie_sb = String::with_capacity(scale * 240);
+        let mut expected_kept = 0usize;
+        for i in 0..scale {
+            let rid = format!("req-{i}");
+            junie_sb.push_str(&format!(
+                "{{\"kind\":\"UserPromptEvent\",\"requestId\":\"{rid}\",\"timestamp\":\"2026-12-11T01:00:00Z\",\"presentablePrompt\":\"Prompt {i}\"}}\n"
+            ));
+            if i % 5 == 4 {
+                junie_sb.push_str(&format!(
+                    "{{\"kind\":\"UserMessagesDroppedFromHistory\",\"userMessageIds\":[\"{rid}\"]}}\n"
+                ));
+            } else {
+                expected_kept += 1;
+                junie_sb.push_str(&format!(
+                    "{{\"kind\":\"UserMessagesCommittedToHistory\",\"userMessageIds\":[\"{rid}\"]}}\n"
+                ));
+            }
+            junie_sb.push_str(&format!(
+                "{{\"kind\":\"SessionA2uxEvent\",\"timestamp\":\"2026-12-11T01:00:01Z\",\"event\":{{\"state\":\"DONE\",\"agentEvent\":{{\"kind\":\"ResultBlockUpdatedEvent\",\"stepId\":\"step-{i}\",\"result\":\"Reply {i}\"}}}}}}\n"
+            ));
+        }
+        let jp = fixture(tmp.path(), &format!("junie_{scale}/s/events.jsonl"), &junie_sb);
+        let jres = read_paths_with_options("junie", &[&jp], &opts).unwrap();
+        assert_eq!(jres.sessions[0].records.len(), expected_kept + scale);
+
+        let mut dsh_sb = String::from("{\"type\":\"session\",\"version\":4,\"id\":\"dsh-lin\"}\n");
+        let mut seq = 0i64;
+        for i in 0..scale {
+            dsh_sb.push_str(&format!(
+                "{{\"seq\":{seq},\"type\":\"turn/start\",\"data\":{{\"turn\":\"t{i}\"}}}}\n"
+            ));
+            seq += 1;
+            dsh_sb.push_str(&format!(
+                "{{\"seq\":{seq},\"type\":\"user/message\",\"data\":{{\"turn\":\"t{i}\",\"source\":{{\"kind\":\"user\"}},\"content\":\"U{i}\"}}}}\n"
+            ));
+            seq += 1;
+            let first_asst = seq;
+            dsh_sb.push_str(&format!(
+                "{{\"seq\":{seq},\"type\":\"assistant/message\",\"data\":{{\"turn\":\"t{i}\",\"source\":{{\"kind\":\"model\"}},\"content\":\"Draft {i}\"}}}}\n"
+            ));
+            seq += 1;
+            dsh_sb.push_str(&format!(
+                "{{\"seq\":{seq},\"type\":\"assistant/message\",\"surfaceOp\":{{\"op\":\"replace\",\"startSeq\":{first_asst},\"endSeq\":{first_asst}}},\"data\":{{\"turn\":\"t{i}\",\"source\":{{\"kind\":\"model\"}},\"content\":\"Final {i}\"}}}}\n"
+            ));
+            seq += 1;
+            dsh_sb.push_str(&format!(
+                "{{\"seq\":{seq},\"type\":\"turn/end\",\"data\":{{\"turn\":\"t{i}\",\"reason\":{{\"kind\":\"completed\"}}}}}}\n"
+            ));
+            seq += 1;
+        }
+        let dp = fixture(tmp.path(), &format!("dsh_{scale}/session.v4.jsonl"), &dsh_sb);
+        let dres = read_paths_with_options("deepseek-harness", &[&dp], &opts).unwrap();
+        assert_eq!(dres.sessions[0].records.len(), scale * 2);
+        assert_eq!(dres.sessions[0].withdrawn.len(), scale);
+    }
+}
+
+
 

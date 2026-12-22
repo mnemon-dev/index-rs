@@ -1,45 +1,87 @@
+use std::borrow::Cow;
+
 use serde_json::Value;
 
-use crate::session::str_at;
+use crate::session::str_cow;
 
 const SYSTEM_REMINDER_OPEN_PREFIX: &str = "<system-reminder";
 const SYSTEM_REMINDER_CLOSE_PREFIX: &str = "</system-reminder";
 
-const CLAUDE_ENVELOPE_TAGS: &[&str] = &[
-    "task-notification",
-    "cross-session-message",
-    "system-reminder",
-    "local-command-caveat",
-    "ide_opened_file",
-    "ide_selection",
-    "command-name",
-    "command-message",
-    "command-args",
-    "local-command-stdout",
-    "local-command-stderr",
-    "channel",
+const CLAUDE_ENVELOPE_SPECS: &[(&str, &str)] = &[
+    ("task-notification", "</task-notification>"),
+    ("cross-session-message", "</cross-session-message>"),
+    ("system-reminder", "</system-reminder>"),
+    ("local-command-caveat", "</local-command-caveat>"),
+    ("ide_opened_file", "</ide_opened_file>"),
+    ("ide_selection", "</ide_selection>"),
+    ("command-name", "</command-name>"),
+    ("command-message", "</command-message>"),
+    ("command-args", "</command-args>"),
+    ("local-command-stdout", "</local-command-stdout>"),
+    ("local-command-stderr", "</local-command-stderr>"),
+    ("channel", "</channel>"),
 ];
 
-pub(crate) fn tag_body(s: &str, tag: &str) -> String {
-    if !s.trim().starts_with('<') {
-        return s.to_string();
+#[inline]
+pub(crate) fn trim_start_fast(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            return &s[i..];
+        }
+        return s[i..].trim_start();
     }
-    let start = format!("<{tag}");
-    let Some(i) = s.find(&start) else {
-        return s.to_string();
+    ""
+}
+
+pub(crate) fn tag_body<'a>(s: &'a str, tag: &str) -> Cow<'a, str> {
+    let lead = trim_start_fast(s);
+    if !lead.starts_with('<') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut search_pos = 0usize;
+    let found_idx = loop {
+        let Some(rel_lt) = s[search_pos..].find('<') else {
+            return Cow::Borrowed(s);
+        };
+        let lt = search_pos + rel_lt;
+        if lt + 1 + tag_bytes.len() <= bytes.len()
+            && &bytes[lt + 1..lt + 1 + tag_bytes.len()] == tag_bytes
+        {
+            break lt;
+        }
+        search_pos = lt + 1;
     };
-    let suffix = &s[i + start.len()..];
+    let suffix = &s[found_idx + 1 + tag_bytes.len()..];
     if suffix.is_empty() || (!suffix.starts_with(' ') && !suffix.starts_with('>')) {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let Some((_, tail)) = suffix.split_once('>') else {
-        return String::new();
+        return Cow::Borrowed("");
     };
-    let close = format!("</{tag}>");
-    let Some((body, _)) = tail.split_once(&close) else {
-        return String::new();
-    };
-    body.trim().to_string()
+    // Find "</tag>" without heap allocation when possible
+    let mut close_search = 0usize;
+    let tail_bytes = tail.as_bytes();
+    while let Some(rel_lt) = tail[close_search..].find("</") {
+        let pos = close_search + rel_lt;
+        let after = pos + 2 + tag_bytes.len();
+        if after < tail_bytes.len()
+            && &tail_bytes[pos + 2..after] == tag_bytes
+            && tail_bytes[after] == b'>'
+        {
+            return Cow::Borrowed(tail[..pos].trim());
+        }
+        close_search = pos + 2;
+    }
+    Cow::Borrowed("")
 }
 
 fn is_tag_name_boundary(after: &str) -> bool {
@@ -134,11 +176,12 @@ fn strip_leading_system_reminder(s: &str) -> Option<&str> {
     Some(s[cursor..].trim())
 }
 
-pub(crate) fn strip_user_envelopes(body: &str) -> String {
-    let mut s = body.trim();
-    if s.is_empty() || !s.starts_with('<') {
-        return body.to_string();
+pub(crate) fn strip_user_envelopes_cow(body: &str) -> Cow<'_, str> {
+    let lead = trim_start_fast(body);
+    if !lead.starts_with(SYSTEM_REMINDER_OPEN_PREFIX) {
+        return Cow::Borrowed(body);
     }
+    let mut s = lead.trim_end();
     let mut changed = false;
     while !s.is_empty() {
         let Some(next) = strip_leading_system_reminder(s) else {
@@ -148,60 +191,75 @@ pub(crate) fn strip_user_envelopes(body: &str) -> String {
         changed = true;
     }
     if !changed {
-        body.to_string()
+        Cow::Borrowed(body)
     } else {
-        s.to_string()
+        Cow::Borrowed(s)
     }
 }
 
-pub(crate) fn claude_user_text(o: &Value, body: &str) -> String {
-    if str_at(o, &["origin.kind"]) == "agent" || str_at(o, &["turnOrigin"]) == "subagent" {
-        return String::new();
+#[cfg(test)]
+pub(crate) fn strip_user_envelopes(body: &str) -> String {
+    strip_user_envelopes_cow(body).into_owned()
+}
+
+pub(crate) fn claude_user_text_cow<'a>(o: &Value, body: &'a str) -> Cow<'a, str> {
+    if str_cow(o, &["origin.kind"]).as_ref() == "agent"
+        || str_cow(o, &["turnOrigin"]).as_ref() == "subagent"
+    {
+        return Cow::Borrowed("");
     }
-    let mut s = body.trim().to_string();
+    let lead = trim_start_fast(body);
+    if !lead.starts_with('<') {
+        return Cow::Borrowed(body);
+    }
+    let mut s = lead.trim_end();
     let mut changed = false;
-    while !s.is_empty() {
-        let next = strip_user_envelopes(&s);
-        if next != s {
-            s = next.trim().to_string();
+    while s.starts_with('<') {
+        if let Some(next) = strip_leading_system_reminder(s) {
+            s = next;
             changed = true;
             continue;
         }
+        let s_bytes = s.as_bytes();
         let mut matched = false;
-        for tag in CLAUDE_ENVELOPE_TAGS {
-            let p1 = format!("<{tag}>");
-            let p2 = format!("<{tag} ");
-            if !s.starts_with(&p1) && !s.starts_with(&p2) {
-                continue;
+        for &(tag, close) in CLAUDE_ENVELOPE_SPECS {
+            let tb = tag.as_bytes();
+            if s_bytes.len() > tb.len() + 1
+                && &s_bytes[1..1 + tb.len()] == tb
+                && (s_bytes[1 + tb.len()] == b'>' || s_bytes[1 + tb.len()] == b' ')
+            {
+                let Some((_, tail)) = s.split_once(close) else {
+                    return Cow::Borrowed("");
+                };
+        s = tail.trim();
+        changed = true;
+        matched = true;
+        break;
             }
-            let close = format!("</{tag}>");
-            let Some((_, tail)) = s.split_once(&close) else {
-                return String::new();
-            };
-            s = tail.trim().to_string();
-            changed = true;
-            matched = true;
-            break;
         }
         if !matched {
             break;
         }
     }
     if !changed {
-        body.to_string()
+        Cow::Borrowed(body)
     } else {
-        s
+        Cow::Borrowed(s)
     }
 }
 
-pub(crate) fn codex_user_text(body: &str) -> String {
-    let trimmed = body.trim();
+pub(crate) fn codex_user_text_cow(body: &str) -> Cow<'_, str> {
+    let lead = trim_start_fast(body);
+    if !lead.starts_with("# Files ") {
+        return Cow::Borrowed(body);
+    }
+    let trimmed = lead.trim_end();
     let Some((header, mut rest)) = trimmed.split_once('\n') else {
-        return body.to_string();
+        return Cow::Borrowed(body);
     };
     match header.trim() {
         "# Files mentioned by the user:" | "# Files pasted by the user:" => {}
-        _ => return body.to_string(),
+        _ => return Cow::Borrowed(body),
     }
     let mut found = false;
     while !rest.is_empty() {
@@ -221,24 +279,29 @@ pub(crate) fn codex_user_text(body: &str) -> String {
             "## My request:" => {
                 let request = rest.trim();
                 if found && !request.is_empty() {
-                    return request.to_string();
+                    return Cow::Borrowed(request);
                 }
-                return body.to_string();
+                return Cow::Borrowed(body);
             }
             _ => {}
         }
         let Some((name, path)) = line.split_once(": ") else {
-            return body.to_string();
+            return Cow::Borrowed(body);
         };
         if !name.starts_with("## ")
             || name[3..].trim().is_empty()
             || !codex_attachment_path(path)
         {
-            return body.to_string();
+            return Cow::Borrowed(body);
         }
         found = true;
     }
-    body.to_string()
+    Cow::Borrowed(body)
+}
+
+#[cfg(test)]
+pub(crate) fn codex_user_text(body: &str) -> String {
+    codex_user_text_cow(body).into_owned()
 }
 
 fn codex_attachment_path(s: &str) -> bool {
@@ -251,29 +314,37 @@ fn codex_attachment_path(s: &str) -> bool {
 }
 
 pub(crate) fn harness_frame(text: &str) -> bool {
-    let trimmed = text.trim();
-    for tag in [
-        "<environment_context>",
-        "<turn_aborted>",
-        "<permissions instructions>",
-        "<INSTRUCTIONS>",
-        "# AGENTS.md instructions for ",
-        "<collaboration_mode>",
-        "<subagent_notification>",
-    ] {
-        if trimmed.starts_with(tag) {
-            return true;
+    let lead = trim_start_fast(text);
+    match lead.as_bytes().first().copied() {
+        Some(b'<') => {
+            for tag in [
+                "<environment_context>",
+                "<turn_aborted>",
+                "<permissions instructions>",
+                "<INSTRUCTIONS>",
+                "<collaboration_mode>",
+                "<subagent_notification>",
+            ] {
+                if lead.starts_with(tag) {
+                    return true;
+                }
+            }
+            false
         }
+        Some(b'#') => lead.starts_with("# AGENTS.md instructions for "),
+        _ => false,
     }
-    false
 }
 
-pub(crate) fn user_request(s: &str) -> String {
+pub(crate) fn user_request_cow(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'<') {
+        return Cow::Borrowed(s.trim());
+    }
     if let Some((_, tail)) = s.split_once("<USER_REQUEST>") {
         if let Some((body, _)) = tail.split_once("</USER_REQUEST>") {
-            return body.trim().to_string();
+            return Cow::Borrowed(body.trim());
         }
     }
     let body = s.split("<ADDITIONAL_METADATA>").next().unwrap_or(s);
-    body.trim().to_string()
+    Cow::Borrowed(body.trim())
 }

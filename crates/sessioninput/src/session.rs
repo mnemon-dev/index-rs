@@ -1,15 +1,16 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::envelopes::{codex_user_text, strip_user_envelopes};
+use crate::envelopes::{codex_user_text_cow, strip_user_envelopes_cow, trim_start_fast};
 use crate::formats::to_slash;
-use crate::mask::mask_sensitive;
+use crate::mask::mask_sensitive_cow;
 use crate::{
-    indexed_message_text, is_assistant_tool_frame, InventorySession, Parent, ReadOptions, Record,
-    Session,
+    indexed_message_text_cow, is_assistant_tool_frame, InventorySession, Parent, ReadOptions,
+    Record, Session,
 };
 
 pub(crate) const DEFAULT_MAX_INDEX_MESSAGE_BYTES: usize = 2 << 20;
@@ -73,14 +74,27 @@ pub(crate) struct Transcript {
     pub ref_set: HashSet<String>,
 }
 
+#[inline]
+fn encode_hex_into(src: &[u8], dst: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in src.iter().enumerate() {
+        dst[i * 2] = HEX[(b >> 4) as usize];
+        dst[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
 pub(crate) fn digest(s: &str) -> String {
     let sum = Sha256::digest(s.as_bytes());
-    hex::encode(&sum[..16])
+    let mut buf = [0u8; 32];
+    encode_hex_into(&sum[..16], &mut buf);
+    String::from_utf8(buf.to_vec()).unwrap()
 }
 
 pub(crate) fn sha256_text(b: &[u8]) -> String {
     let sum = Sha256::digest(b);
-    hex::encode(sum)
+    let mut buf = [0u8; 64];
+    encode_hex_into(&sum, &mut buf);
+    String::from_utf8(buf.to_vec()).unwrap()
 }
 
 pub(crate) fn message_id1_and_prefix(m: &Message) -> (String, String) {
@@ -89,9 +103,16 @@ pub(crate) fn message_id1_and_prefix(m: &Message) -> (String, String) {
     hasher.update([0u8]);
     hasher.update(m.id.as_bytes());
     let sum = hasher.finalize();
-    let hex16 = hex::encode(&sum[..16]);
-    let prefix = format!("msg-{hex16}-");
-    let id1 = format!("{prefix}1");
+    let mut hex_buf = [0u8; 32];
+    encode_hex_into(&sum[..16], &mut hex_buf);
+    let hex16 = std::str::from_utf8(&hex_buf).unwrap();
+    let mut prefix = String::with_capacity(37);
+    prefix.push_str("msg-");
+    prefix.push_str(hex16);
+    prefix.push('-');
+    let mut id1 = String::with_capacity(38);
+    id1.push_str(&prefix);
+    id1.push('1');
     (id1, prefix)
 }
 
@@ -101,7 +122,14 @@ pub(crate) fn message_prefix(m: &Message) -> String {
     hasher.update([0u8]);
     hasher.update(m.id.as_bytes());
     let sum = hasher.finalize();
-    format!("msg-{}-", hex::encode(&sum[..16]))
+    let mut hex_buf = [0u8; 32];
+    encode_hex_into(&sum[..16], &mut hex_buf);
+    let hex16 = std::str::from_utf8(&hex_buf).unwrap();
+    let mut prefix = String::with_capacity(37);
+    prefix.push_str("msg-");
+    prefix.push_str(hex16);
+    prefix.push('-');
+    prefix
 }
 
 pub(crate) fn source_key(format: &str, id: &str) -> String {
@@ -152,6 +180,24 @@ pub(crate) fn summarize_title(s: &str) -> String {
     }
 }
 
+#[inline]
+fn fill_role_id_key(buf: &mut String, role: &str, id: &str) {
+    buf.clear();
+    buf.reserve(role.len() + 1 + id.len());
+    buf.push_str(role);
+    buf.push('\0');
+    buf.push_str(id);
+}
+
+#[inline]
+pub(crate) fn make_role_id_key(role: &str, id: &str) -> String {
+    let mut k = String::with_capacity(role.len() + 1 + id.len());
+    k.push_str(role);
+    k.push('\0');
+    k.push_str(id);
+    k
+}
+
 impl Transcript {
     pub fn new(id: String, inventory: bool) -> Self {
         Self {
@@ -165,6 +211,13 @@ impl Transcript {
         if parent.is_empty() || parent == self.id {
             return;
         }
+        if let Some(existing) = self.parents.get_mut(parent) {
+            if existing != relation {
+                existing.clear();
+                existing.push_str(relation);
+            }
+            return;
+        }
         self.parents.insert(parent.to_string(), relation.to_string());
     }
 
@@ -173,30 +226,81 @@ impl Transcript {
         if r.is_empty() || r.len() > 260 || r.contains(['\r', '\n', '\0']) {
             return;
         }
-        if self.refs.len() >= 256 {
+        if self.refs.len() >= 256 || self.ref_set.contains(r) {
             return;
         }
-        if self.ref_set.insert(r.to_string()) {
-            self.refs.push(r.to_string());
-        }
+        let owned = r.to_string();
+        self.ref_set.insert(owned.clone());
+        self.refs.push(owned);
     }
 
     pub fn say(&mut self, id: &str, role: &str, body: &str, at: &str) {
-        self.say_phase(id, role, body, at, ReplyPhase::Unmarked);
+        self.say_phase_cow(id, role, Cow::Borrowed(body), at, ReplyPhase::Unmarked);
     }
 
+    #[cfg(test)]
     pub fn say_phase(&mut self, id: &str, role: &str, body: &str, at: &str, phase: ReplyPhase) {
+        self.say_phase_cow(id, role, Cow::Borrowed(body), at, phase);
+    }
+
+    pub fn say_phase_cow(
+        &mut self,
+        id: &str,
+        role: &str,
+        body: Cow<'_, str>,
+        at: &str,
+        phase: ReplyPhase,
+    ) {
         if role != "user" && role != "assistant" {
             return;
         }
         let mut clean_body = if role == "user" {
-            strip_user_envelopes(body)
+            match body {
+                Cow::Borrowed(b) => {
+                    let stripped = strip_user_envelopes_cow(b);
+                    if stripped.trim().is_empty() {
+                        return;
+                    }
+                    if self.inventory {
+                        String::new()
+                    } else {
+                        stripped.into_owned()
+                    }
+                }
+                Cow::Owned(s) => {
+                    let lead = trim_start_fast(&s);
+                    if !lead.starts_with("<system-reminder") {
+                        if lead.is_empty() {
+                            return;
+                        }
+                        if self.inventory {
+                            String::new()
+                        } else {
+                            s
+                        }
+                    } else {
+                        let stripped = strip_user_envelopes_cow(&s);
+                        if stripped.trim().is_empty() {
+                            return;
+                        }
+                        if self.inventory {
+                            String::new()
+                        } else {
+                            stripped.into_owned()
+                        }
+                    }
+                }
+            }
         } else {
-            body.to_string()
+            if trim_start_fast(body.as_ref()).is_empty() {
+                return;
+            }
+            if self.inventory {
+                String::new()
+            } else {
+                body.into_owned()
+            }
         };
-        if clean_body.trim().is_empty() {
-            return;
-        }
         if self.inventory {
             clean_body.clear();
         }
@@ -226,7 +330,7 @@ impl Transcript {
             }
         }
         for m in self.pending.drain(..) {
-            let k = format!("{}\0{}", m.role, m.id);
+            let k = make_role_id_key(&m.role, &m.id);
             if !self.withdrawn.is_empty() {
                 self.withdrawn.remove(&k);
             }
@@ -246,25 +350,42 @@ impl Transcript {
         } else {
             ReplyPhase::Intermediate
         };
-        self.publish(id, role, body, at, phase);
+        self.publish_cow(id, role, Cow::Borrowed(body), at, phase);
     }
 
-    pub fn publish(&mut self, id: &str, role: &str, body: &str, at: &str, phase: ReplyPhase) {
-        self.say_phase(id, role, body, at, phase);
-        if !self.explicit
+    pub fn publish_cow(
+        &mut self,
+        id: &str,
+        role: &str,
+        body: Cow<'_, str>,
+        at: &str,
+        phase: ReplyPhase,
+    ) {
+        let should_commit = !self.explicit
             && role == "assistant"
             && phase != ReplyPhase::Intermediate
-            && !body.trim().is_empty()
-        {
+            && !trim_start_fast(body.as_ref()).is_empty();
+        self.say_phase_cow(id, role, body, at, phase);
+        if should_commit {
             self.commit();
         }
+    }
+
+    pub fn publish_owned_message(&mut self, m: Message) {
+        self.cur_byte_offset = m.byte_offset;
+        self.cur_byte_len = m.byte_len;
+        self.cur_line_no = m.line_no;
+        self.publish_cow(&m.id, &m.role, Cow::Owned(m.text), &m.at, m.phase);
     }
 
     pub fn retract(&mut self, id: &str, role: &str) {
         if role.is_empty() || id.is_empty() {
             return;
         }
-        let k = format!("{role}\0{id}");
+        let k = make_role_id_key(role, id);
+        if self.withdrawn.contains_key(&k) {
+            return;
+        }
         self.withdrawn.insert(
             k,
             Message {
@@ -280,13 +401,19 @@ impl Transcript {
     }
 
     pub fn summary(&self, format: &str) -> InventorySession {
-        let mut msg_count = 0usize;
-        for m in &self.messages {
-            let k = format!("{}\0{}", m.role, m.id);
-            if !self.withdrawn.contains_key(&k) {
-                msg_count += 1;
+        let msg_count = if self.withdrawn.is_empty() {
+            self.messages.len()
+        } else {
+            let mut cnt = 0usize;
+            let mut key_buf = String::with_capacity(64);
+            for m in &self.messages {
+                fill_role_id_key(&mut key_buf, &m.role, &m.id);
+                if !self.withdrawn.contains_key(&key_buf) {
+                    cnt += 1;
+                }
             }
-        }
+            cnt
+        };
         let pending = self.pending.len();
         let withdrawn = self.withdrawn.len();
         let status = if msg_count > 0 {
@@ -334,10 +461,11 @@ impl Transcript {
                 }
             }
         };
+        let mut key_buf = String::new();
         for orig in &self.messages {
             if !self.withdrawn.is_empty() {
-                let k = format!("{}\0{}", orig.role, orig.id);
-                if self.withdrawn.contains_key(&k) {
+                fill_role_id_key(&mut key_buf, &orig.role, &orig.id);
+                if self.withdrawn.contains_key(&key_buf) {
                     continue;
                 }
             }
@@ -349,22 +477,24 @@ impl Transcript {
             if orig.role != "assistant" {
                 continue;
             }
-            let mut m = orig.clone();
-            if is_assistant_tool_frame(&m.text)
-                || is_tool_result_envelope_text(&m.text)
-                || is_automated_assistant_noise(&m.text)
+            let mut phase = orig.phase;
+            if is_assistant_tool_frame(&orig.text)
+                || is_tool_result_envelope_text(&orig.text)
+                || is_automated_assistant_noise(&orig.text)
             {
-                m.phase = ReplyPhase::Intermediate;
+                phase = ReplyPhase::Intermediate;
             }
             if reply.as_ref().map(|r| r.phase) == Some(ReplyPhase::Final)
-                && m.phase == ReplyPhase::Final
+                && phase == ReplyPhase::Final
             {
                 flush(&mut reply, &mut out);
             }
             if reply.as_ref().map(|r| r.phase) != Some(ReplyPhase::Final) {
-                reply = Some(m.clone());
+                let mut m = orig.clone();
+                m.phase = phase;
+                reply = Some(m);
             }
-            if m.ends_turn {
+            if orig.ends_turn {
                 flush(&mut reply, &mut out);
             }
         }
@@ -372,15 +502,26 @@ impl Transcript {
         out
     }
 
+    #[cfg(test)]
     pub fn to_session(&mut self, format: &str, path: &str, opts: &ReadOptions) -> Session {
+        self.clone().drain_to_session(format, path, opts)
+    }
+
+    pub fn drain_to_session(&mut self, format: &str, path: &str, opts: &ReadOptions) -> Session {
         if self.id.is_empty() {
             self.id = format!("file-{}", digest(&to_slash(path)));
         }
         let source = source_id(format, &self.id);
-        let mut identity = self.id.as_str();
-        if (format == "openclaw" || format == "qclaw") && identity.starts_with("main:") {
-            identity = &identity["main:".len()..];
-        }
+        let identity_owned: String;
+        let identity: &str =
+            if (format == "openclaw" || format == "qclaw") && self.id.starts_with("main:") {
+                identity_owned = self.id["main:".len()..].to_string();
+                &identity_owned
+            } else {
+                // Clone only if needed? Borrow check: we drain `self.messages` below, so owning `identity_owned` frees `&self.id`!
+                identity_owned = self.id.clone();
+                &identity_owned
+            };
         let mut project_name = self.project_name.clone();
         if project_name.is_empty() && !self.cwd.is_empty() {
             let cleaned = fileidentity::clean_native(&self.cwd);
@@ -416,59 +557,78 @@ impl Transcript {
         let mut in_automated_turn = false;
         let mut user_turns_total = 0usize;
         let mut user_turns_automated = 0usize;
-        let loc_base = format!("session://{format}/{}#", fileidentity::path_escape(identity));
+        let loc_base = format!("session://{format}/{}#", fileidentity::path_escape_cow(identity));
         let user_loc_base = format!("{loc_base}user/");
         let asst_loc_base = format!("{loc_base}assistant/");
 
-        let messages_storage;
-        let messages: &[Message] = if opts.final_replies_only {
-            messages_storage = self.final_dialogue();
-            &messages_storage
+        let messages: Vec<Message> = if opts.final_replies_only {
+            self.final_dialogue()
         } else {
-            &self.messages
+            std::mem::take(&mut self.messages)
         };
 
         let mut title = self.title.clone();
         let mut records = Vec::with_capacity(messages.len());
+        let mut key_buf = String::new();
+        let is_codex = format == "codex";
 
         for m in messages {
             if !self.withdrawn.is_empty() {
-                let k = format!("{}\0{}", m.role, m.id);
-                if self.withdrawn.contains_key(&k) {
+                fill_role_id_key(&mut key_buf, &m.role, &m.id);
+                if self.withdrawn.contains_key(&key_buf) {
                     continue;
                 }
             }
-            let raw_body = if format == "codex" && m.role == "user" {
-                codex_user_text(&m.text)
+            let (id1, prefix) = message_id1_and_prefix(&m);
+            let Message {
+                id: msg_id,
+                role: msg_role,
+                text: msg_text,
+                at: msg_at,
+                byte_offset,
+                byte_len,
+                line_no,
+                ..
+            } = m;
+
+            let clean_owned: String = if is_codex && msg_role == "user" {
+                let raw_body = codex_user_text_cow(&msg_text);
+                match indexed_message_text_cow(raw_body.as_ref()) {
+                    Cow::Borrowed(s) if s.len() == msg_text.len() => msg_text,
+                    other => other.into_owned(),
+                }
             } else {
-                m.text.clone()
+                match indexed_message_text_cow(&msg_text) {
+                    Cow::Borrowed(_) => msg_text,
+                    Cow::Owned(masked) => masked,
+                }
             };
-            let clean = indexed_message_text(&raw_body);
-            if is_tool_result_envelope_text(&clean) {
+
+            if is_tool_result_envelope_text(&clean_owned) {
                 continue;
             }
             let mut turn_kind = String::new();
-            if m.role == "user" {
+            if msg_role == "user" {
                 user_turns_total += 1;
-                if is_automated_harness_frame(&clean) {
+                if is_automated_harness_frame(&clean_owned) {
                     in_automated_turn = true;
                     user_turns_automated += 1;
                     turn_kind = "automated".to_string();
                 } else {
                     in_automated_turn = false;
                 }
-            } else if in_automated_turn || is_automated_assistant_noise(&clean) {
+            } else if in_automated_turn || is_automated_assistant_noise(&clean_owned) {
                 turn_kind = "automated".to_string();
             }
             if title.is_empty()
-                && m.role == "user"
+                && msg_role == "user"
                 && turn_kind != "automated"
-                && !clean.trim().is_empty()
+                && !trim_start_fast(&clean_owned).is_empty()
             {
-                title = summarize_title(&clean);
+                title = summarize_title(&clean_owned);
             }
             let role_loc_base: String;
-            let base_ref = match m.role.as_str() {
+            let base_ref = match msg_role.as_str() {
                 "user" => user_loc_base.as_str(),
                 "assistant" => asst_loc_base.as_str(),
                 other => {
@@ -476,22 +636,24 @@ impl Transcript {
                     role_loc_base.as_str()
                 }
             };
-            let escaped_id = fileidentity::path_escape(&m.id);
+            let escaped_id = fileidentity::path_escape_cow(&msg_id);
             let locator = if base_ref.len() + escaped_id.len() > 2000 {
                 format!(
                     "session://{format}/{}#{}/{}",
                     digest(identity),
-                    m.role,
-                    digest(&m.id)
+                    msg_role,
+                    digest(&msg_id)
                 )
             } else {
-                format!("{base_ref}{escaped_id}")
+                let mut loc = String::with_capacity(base_ref.len() + escaped_id.len());
+                loc.push_str(base_ref);
+                loc.push_str(&escaped_id);
+                loc
             };
-            let (id1, prefix) = message_id1_and_prefix(m);
-            owned_prefixes.insert(locator.clone(), prefix.clone());
 
             if opts.no_split {
-                let mut body = clean;
+                owned_prefixes.insert(locator.clone(), prefix);
+                let mut body = clean_owned;
                 if body.len() > max_msg_bytes {
                     let mut size = max_msg_bytes;
                     while size > 0 && !body.is_char_boundary(size) {
@@ -501,21 +663,42 @@ impl Transcript {
                 }
                 records.push(Record {
                     id: id1,
-                    native_msg_id: m.id.clone(),
-                    role: m.role.clone(),
+                    native_msg_id: msg_id,
+                    role: msg_role,
                     turn_kind,
                     title: String::new(),
                     content: body,
                     locator,
-                    event_at: m.at.clone(),
-                    byte_offset: m.byte_offset,
-                    byte_len: m.byte_len,
-                    line_no: m.line_no,
+                    event_at: msg_at,
+                    byte_offset,
+                    byte_len,
+                    line_no,
                 });
                 continue;
             }
 
-            let mut rem = clean.as_str();
+            if clean_owned.len() <= 100_000 {
+                owned_prefixes.insert(locator.clone(), prefix);
+                if !clean_owned.is_empty() {
+                    records.push(Record {
+                        id: id1,
+                        native_msg_id: msg_id,
+                        role: msg_role,
+                        turn_kind,
+                        title: String::new(),
+                        content: clean_owned,
+                        locator,
+                        event_at: msg_at,
+                        byte_offset,
+                        byte_len,
+                        line_no,
+                    });
+                }
+                continue;
+            }
+
+            owned_prefixes.insert(locator.clone(), prefix.clone());
+            let mut rem = clean_owned.as_str();
             let mut part = 1usize;
             while !rem.is_empty() {
                 let mut size = rem.len().min(100_000);
@@ -529,16 +712,16 @@ impl Transcript {
                 };
                 records.push(Record {
                     id: rec_id,
-                    native_msg_id: m.id.clone(),
-                    role: m.role.clone(),
+                    native_msg_id: msg_id.clone(),
+                    role: msg_role.clone(),
                     turn_kind: turn_kind.clone(),
                     title: String::new(),
                     content: rem[..size].to_string(),
                     locator: locator.clone(),
-                    event_at: m.at.clone(),
-                    byte_offset: m.byte_offset,
-                    byte_len: m.byte_len,
-                    line_no: m.line_no,
+                    event_at: msg_at.clone(),
+                    byte_offset,
+                    byte_len,
+                    line_no,
                 });
                 rem = &rem[size..];
                 part += 1;
@@ -581,36 +764,40 @@ impl Transcript {
 }
 
 pub(crate) fn is_tool_result_envelope_text(text: &str) -> bool {
-    let trimmed = text.trim();
-    for prefix in [
-        "[external_agent_tool_result]",
-        "<tool_response>",
-        "<tool_response ",
-        "<function_response>",
-        "<function_response ",
-        "<tool_output>",
-        "<tool_output ",
-    ] {
-        if trimmed.starts_with(prefix) {
-            return true;
+    let lead = trim_start_fast(text);
+    match lead.as_bytes().first().copied() {
+        Some(b'[') => lead.starts_with("[external_agent_tool_result]"),
+        Some(b'<') => {
+            for prefix in [
+                "<tool_response>",
+                "<tool_response ",
+                "<function_response>",
+                "<function_response ",
+                "<tool_output>",
+                "<tool_output ",
+            ] {
+                if lead.starts_with(prefix) {
+                    return true;
+                }
+            }
+            false
         }
+        _ => false,
     }
-    false
 }
 
 pub(crate) fn is_automated_assistant_noise(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed == "NO_REPLY" || trimmed == "HEARTBEAT_OK" {
-        return true;
+    let lead = trim_start_fast(text);
+    match lead.as_bytes().first().copied() {
+        Some(b'N') => lead.trim_end() == "NO_REPLY",
+        Some(b'H') => lead.trim_end() == "HEARTBEAT_OK",
+        Some(b'<') => is_automated_harness_frame_lead(lead),
+        _ => false,
     }
-    is_automated_harness_frame(trimmed)
 }
 
-pub(crate) fn is_automated_harness_frame(text: &str) -> bool {
-    let trimmed = text.trim();
-    if !trimmed.starts_with('<') {
-        return false;
-    }
+#[inline]
+fn is_automated_harness_frame_lead(lead: &str) -> bool {
     for prefix in [
         "<heartbeat>",
         "<heartbeat ",
@@ -628,11 +815,19 @@ pub(crate) fn is_automated_harness_frame(text: &str) -> bool {
         "<environment_context>",
         "<INSTRUCTIONS>",
     ] {
-        if trimmed.starts_with(prefix) {
+        if lead.starts_with(prefix) {
             return true;
         }
     }
     false
+}
+
+pub(crate) fn is_automated_harness_frame(text: &str) -> bool {
+    let lead = trim_start_fast(text);
+    if !lead.starts_with('<') {
+        return false;
+    }
+    is_automated_harness_frame_lead(lead)
 }
 
 pub(crate) fn list(v: &Value) -> Option<&[Value]> {
@@ -655,22 +850,32 @@ pub(crate) fn field<'a>(mut v: &'a Value, mut path: &str) -> Option<&'a Value> {
     }
 }
 
-pub(crate) fn string_value(v: Option<&Value>) -> String {
+#[inline]
+pub(crate) fn string_value_cow<'a>(v: Option<&'a Value>) -> Cow<'a, str> {
     match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(Value::Number(n)) => Cow::Owned(n.to_string()),
+        _ => Cow::Borrowed(""),
     }
 }
 
-pub(crate) fn str_at(v: &Value, paths: &[&str]) -> String {
+pub(crate) fn string_value(v: Option<&Value>) -> String {
+    string_value_cow(v).into_owned()
+}
+
+#[inline]
+pub(crate) fn str_cow<'a>(v: &'a Value, paths: &[&str]) -> Cow<'a, str> {
     for &p in paths {
-        let s = string_value(field(v, p));
+        let s = string_value_cow(field(v, p));
         if !s.is_empty() {
             return s;
         }
     }
-    String::new()
+    Cow::Borrowed("")
+}
+
+pub(crate) fn str_at(v: &Value, paths: &[&str]) -> String {
+    str_cow(v, paths).into_owned()
 }
 
 pub(crate) fn val_at<'a>(v: &'a Value, paths: &[&str]) -> Option<&'a Value> {
@@ -702,44 +907,85 @@ pub(crate) fn role_of(s: &str) -> &'static str {
     }
 }
 
-pub(crate) fn visible(v: Option<&Value>) -> String {
+pub(crate) fn visible_cow<'a>(v: Option<&'a Value>) -> Cow<'a, str> {
     let Some(val) = v else {
-        return String::new();
+        return Cow::Borrowed("");
     };
     if let Some(s) = val.as_str() {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let Some(items) = list(val) else {
-        return String::new();
+        return Cow::Borrowed("");
     };
     if items.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    let mut parts: Vec<String> = Vec::new();
+    let mut first: Option<Cow<'a, str>> = None;
+    let mut multi: Option<String> = None;
     for x in items {
-        if let Some(s) = x.as_str() {
-            parts.push(s.to_string());
-        } else if x.is_object() {
-            if bool_at(x, "thought")
-                || bool_at(x, "hidden")
-                || bool_at(x, "synthetic")
-                || field(x, "functionCall").is_some_and(|f| !f.is_null())
-                || field(x, "functionResponse").is_some_and(|f| !f.is_null())
+        let part: Cow<'a, str> = if let Some(s) = x.as_str() {
+            Cow::Borrowed(s)
+        } else if let Some(m) = x.as_object() {
+            if m.get("thought").and_then(Value::as_bool).unwrap_or(false)
+                || m.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+                || m.get("synthetic").and_then(Value::as_bool).unwrap_or(false)
+                || m.get("functionCall").is_some_and(|f| !f.is_null())
+                || m.get("functionResponse").is_some_and(|f| !f.is_null())
             {
                 continue;
             }
-            match str_at(x, &["type", "kind"]).as_str() {
+            let kind = {
+                let t = string_value_cow(m.get("type"));
+                if !t.is_empty() {
+                    t
+                } else {
+                    string_value_cow(m.get("kind"))
+                }
+            };
+            match kind.as_ref() {
                 "" | "text" | "input_text" | "output_text" | "Text" | "markdown" | "text/plain" => {
-                    let p = str_at(x, &["text", "value", "data", "content"]);
-                    if !p.is_empty() {
-                        parts.push(p);
+                    let mut p = Cow::Borrowed("");
+                    for k in ["text", "value", "data", "content"] {
+                        let cand = string_value_cow(m.get(k));
+                        if !cand.is_empty() {
+                            p = cand;
+                            break;
+                        }
                     }
+                    if p.is_empty() {
+                        continue;
+                    }
+                    p
                 }
                 _ => continue,
             }
+        } else {
+            continue;
+        };
+        if let Some(buf) = &mut multi {
+            buf.push('\n');
+            buf.push_str(&part);
+        } else if let Some(prev) = first.take() {
+            let mut buf = String::with_capacity(prev.len() + 1 + part.len() + 64);
+            buf.push_str(&prev);
+            buf.push('\n');
+            buf.push_str(&part);
+            multi = Some(buf);
+        } else {
+            first = Some(part);
         }
     }
-    parts.join("\n")
+    if let Some(buf) = multi {
+        Cow::Owned(buf)
+    } else if let Some(single) = first {
+        single
+    } else {
+        Cow::Borrowed("")
+    }
+}
+
+pub(crate) fn visible(v: Option<&Value>) -> String {
+    visible_cow(v).into_owned()
 }
 
 fn parse_2_digits(b: &[u8]) -> Option<u32> {
@@ -807,22 +1053,72 @@ pub(crate) fn is_canonical_utc_rfc3339_nano(s: &str) -> bool {
 }
 
 pub(crate) fn format_utc_rfc3339_nano(dt: DateTime<Utc>) -> String {
-    let base = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+    use chrono::{Datelike, Timelike};
+    let year = dt.year();
+    if !(0..=9999).contains(&year) {
+        let base = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut nanos = dt.timestamp_subsec_nanos();
+        if nanos >= 1_000_000_000 {
+            nanos -= 1_000_000_000;
+        }
+        return if nanos == 0 {
+            format!("{base}Z")
+        } else {
+            let frac = format!("{nanos:09}");
+            let trimmed = frac.trim_end_matches('0');
+            format!("{base}.{trimmed}Z")
+        };
+    }
+    let y = year as u32;
+    let mo = dt.month();
+    let d = dt.day();
+    let h = dt.hour();
+    let mi = dt.minute();
+    let s = dt.second();
     let mut nanos = dt.timestamp_subsec_nanos();
     if nanos >= 1_000_000_000 {
         nanos -= 1_000_000_000;
     }
+    let mut buf = [0u8; 30];
+    buf[0] = b'0' + ((y / 1000) % 10) as u8;
+    buf[1] = b'0' + ((y / 100) % 10) as u8;
+    buf[2] = b'0' + ((y / 10) % 10) as u8;
+    buf[3] = b'0' + (y % 10) as u8;
+    buf[4] = b'-';
+    buf[5] = b'0' + (mo / 10) as u8;
+    buf[6] = b'0' + (mo % 10) as u8;
+    buf[7] = b'-';
+    buf[8] = b'0' + (d / 10) as u8;
+    buf[9] = b'0' + (d % 10) as u8;
+    buf[10] = b'T';
+    buf[11] = b'0' + (h / 10) as u8;
+    buf[12] = b'0' + (h % 10) as u8;
+    buf[13] = b':';
+    buf[14] = b'0' + (mi / 10) as u8;
+    buf[15] = b'0' + (mi % 10) as u8;
+    buf[16] = b':';
+    buf[17] = b'0' + (s / 10) as u8;
+    buf[18] = b'0' + (s % 10) as u8;
     if nanos == 0 {
-        format!("{base}Z")
-    } else {
-        let frac = format!("{nanos:09}");
-        let trimmed = frac.trim_end_matches('0');
-        format!("{base}.{trimmed}Z")
+        buf[19] = b'Z';
+        return std::str::from_utf8(&buf[..20]).unwrap().to_string();
     }
+    buf[19] = b'.';
+    let mut n = nanos;
+    for k in (20..29).rev() {
+        buf[k] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let mut end = 29usize;
+    while end > 20 && buf[end - 1] == b'0' {
+        end -= 1;
+    }
+    buf[end] = b'Z';
+    std::str::from_utf8(&buf[..=end]).unwrap().to_string()
 }
 
 pub(crate) fn stamp(v: Option<&Value>) -> String {
-    let s = string_value(v);
+    let s = string_value_cow(v);
     stamp_str(&s)
 }
 
@@ -1008,19 +1304,25 @@ pub(crate) fn event_time(o: &Value) -> String {
 }
 
 pub(crate) fn hidden(o: &Value) -> bool {
-    if o.is_null() {
+    let Some(m) = o.as_object() else {
         return false;
-    }
-    bool_at(o, "isMeta")
-        || bool_at(o, "isCompactSummary")
-        || bool_at(o, "isSidechain")
-        || bool_at(o, "hidden")
-        || bool_at(o, "hide")
-        || bool_at(o, "partial")
-        || bool_at(o, "synthetic")
-        || bool_at(o, "metadata.is_visually_hidden_from_conversation")
-        || !str_at(o, &["synthetic_reason"]).is_empty()
-        || str_at(o, &["visibility"]) == "llm_only"
+    };
+    m.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("isCompactSummary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || m.get("isSidechain").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("hide").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("partial").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("synthetic").and_then(Value::as_bool).unwrap_or(false)
+        || m.get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|md| md.get("is_visually_hidden_from_conversation"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || !string_value_cow(m.get("synthetic_reason")).is_empty()
+        || string_value_cow(m.get("visibility")).as_ref() == "llm_only"
 }
 
 pub(crate) fn is_ongoing_finish_reason(finish: &str) -> bool {
@@ -1053,19 +1355,19 @@ pub(crate) fn emit(
     id: &str,
     content: Option<&Value>,
 ) {
-    if hidden(outer) || hidden(inner) {
+    if hidden(outer) || (!std::ptr::eq(outer, inner) && hidden(inner)) {
         return;
     }
     let r = role_of(role);
     if r.is_empty() {
         return;
     }
-    let finish = str_at(
+    let finish = str_cow(
         inner,
         &["stop_reason", "stopReason", "finish_reason", "finishReason"],
     );
     let mut at = event_time(outer);
-    if at.is_empty() {
+    if at.is_empty() && !std::ptr::eq(outer, inner) {
         at = event_time(inner);
     }
     let mut ongoing = is_ongoing_finish_reason(&finish)
@@ -1073,7 +1375,7 @@ pub(crate) fn emit(
         || !list_opt(field(inner, "toolCalls")).is_empty();
     if !ongoing {
         for part in list_opt(content) {
-            if is_tool_call_part_type(&str_at(part, &["type"]))
+            if is_tool_call_part_type(&str_cow(part, &["type"]))
                 || field(part, "functionCall").is_some_and(|f| !f.is_null())
             {
                 ongoing = true;
@@ -1081,148 +1383,229 @@ pub(crate) fn emit(
             }
         }
     }
-    let mut phase = phase_of(&str_at(inner, &["phase"]));
+    let mut phase = phase_of(&str_cow(inner, &["phase"]));
     if ongoing {
         phase = ReplyPhase::Intermediate;
     }
-    t.publish(id, r, &visible(content), &at, phase);
+    t.publish_cow(id, r, visible_cow(content), &at, phase);
 }
 
-pub(crate) fn harvest_metadata(t: &mut Transcript, o: &Value, decode_fn: fn(&[u8]) -> anyhow::Result<Value>) {
-    if !o.is_object() {
-        return;
+#[inline]
+fn first_map_str<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Cow<'a, str> {
+    for &k in keys {
+        let s = string_value_cow(map.get(k));
+        if !s.is_empty() {
+            return s;
+        }
     }
+    Cow::Borrowed("")
+}
+
+pub(crate) fn harvest_metadata(
+    t: &mut Transcript,
+    o: &Value,
+    decode_fn: fn(&[u8]) -> anyhow::Result<Value>,
+) {
+    let Some(map) = o.as_object() else {
+        return;
+    };
+    let payload = map.get("payload").and_then(Value::as_object);
+    let data = map.get("data").and_then(Value::as_object);
+    let message = map.get("message").and_then(Value::as_object);
+
     if t.cwd.is_empty() {
-        let c = str_at(
-            o,
-            &[
-                "cwd",
-                "payload.cwd",
-                "data.cwd",
-                "session.cwd",
-                "working_directory",
-                "workingDirectory",
-                "workspace",
-                "projectPath",
-                "metadata.cwd",
-            ],
-        );
+        let mut c = string_value_cow(map.get("cwd"));
+        if c.is_empty() {
+            if let Some(p) = payload {
+                c = string_value_cow(p.get("cwd"));
+            }
+        }
+        if c.is_empty() {
+            if let Some(d) = data {
+                c = string_value_cow(d.get("cwd"));
+            }
+        }
+        if c.is_empty() {
+            if let Some(sess) = map.get("session").and_then(Value::as_object) {
+                c = string_value_cow(sess.get("cwd"));
+            }
+        }
+        if c.is_empty() {
+            c = first_map_str(
+                map,
+                &[
+                    "working_directory",
+                    "workingDirectory",
+                    "workspace",
+                    "projectPath",
+                ],
+            );
+        }
+        if c.is_empty() {
+            if let Some(md) = map.get("metadata").and_then(Value::as_object) {
+                c = string_value_cow(md.get("cwd"));
+            }
+        }
         if !c.is_empty() {
             t.cwd = fileidentity::clean_workspace(&c);
         }
     }
     if t.project_name.is_empty() {
-        let p = str_at(
-            o,
-            &[
-                "projectName",
-                "project_name",
-                "payload.projectName",
-                "payload.project_name",
-            ],
-        );
+        let mut p = first_map_str(map, &["projectName", "project_name"]);
+        if p.is_empty() {
+            if let Some(pl) = payload {
+                p = first_map_str(pl, &["projectName", "project_name"]);
+            }
+        }
         if !p.is_empty() {
-            t.project_name = p;
+            t.project_name = p.into_owned();
         }
     }
     if t.git_branch.is_empty() {
-        let b = str_at(
-            o,
-            &[
-                "gitBranch",
-                "git_branch",
-                "payload.git.branch",
-                "git.branch",
-                "payload.git_branch",
-                "data.gitBranch",
-            ],
-        );
+        let mut b = first_map_str(map, &["gitBranch", "git_branch"]);
+        if b.is_empty() {
+            if let Some(pl) = payload {
+                if let Some(git) = pl.get("git").and_then(Value::as_object) {
+                    b = string_value_cow(git.get("branch"));
+                }
+            }
+        }
+        if b.is_empty() {
+            if let Some(git) = map.get("git").and_then(Value::as_object) {
+                b = string_value_cow(git.get("branch"));
+            }
+        }
+        if b.is_empty() {
+            if let Some(pl) = payload {
+                b = string_value_cow(pl.get("git_branch"));
+            }
+        }
+        if b.is_empty() {
+            if let Some(d) = data {
+                b = string_value_cow(d.get("gitBranch"));
+            }
+        }
         if !b.is_empty() {
-            t.git_branch = b;
+            t.git_branch = b.into_owned();
         }
     }
     if t.primary_model.is_empty() {
-        let m = str_at(
-            o,
-            &[
-                "message.model",
-                "model",
-                "payload.model",
-                "data.model",
-                "model_name",
-                "payload.info.model",
-            ],
-        );
+        let mut m = if let Some(msg) = message {
+            string_value_cow(msg.get("model"))
+        } else {
+            Cow::Borrowed("")
+        };
+        if m.is_empty() {
+            m = string_value_cow(map.get("model"));
+        }
+        if m.is_empty() {
+            if let Some(pl) = payload {
+                m = string_value_cow(pl.get("model"));
+            }
+        }
+        if m.is_empty() {
+            if let Some(d) = data {
+                m = string_value_cow(d.get("model"));
+            }
+        }
+        if m.is_empty() {
+            m = string_value_cow(map.get("model_name"));
+        }
+        if m.is_empty() {
+            if let Some(pl) = payload {
+                if let Some(info) = pl.get("info").and_then(Value::as_object) {
+                    m = string_value_cow(info.get("model"));
+                }
+            }
+        }
         if !m.is_empty() {
-            t.primary_model = m;
+            t.primary_model = m.into_owned();
         }
     }
     if t.title.is_empty() {
-        let ttl = str_at(
-            o,
-            &[
-                "title",
-                "summary",
-                "session_title",
-                "payload.title",
-                "data.title",
-            ],
-        );
+        let mut ttl = first_map_str(map, &["title", "summary", "session_title"]);
+        if ttl.is_empty() {
+            if let Some(pl) = payload {
+                ttl = string_value_cow(pl.get("title"));
+            }
+        }
+        if ttl.is_empty() {
+            if let Some(d) = data {
+                ttl = string_value_cow(d.get("title"));
+            }
+        }
         if !ttl.is_empty() {
             t.title = summarize_title(&ttl);
         }
     }
-    harvest_tool_refs(t, o, decode_fn);
+    if t.refs.len() < 256 {
+        harvest_tool_refs(t, message, payload, decode_fn);
+    }
 }
 
-fn harvest_tool_refs(t: &mut Transcript, o: &Value, decode_fn: fn(&[u8]) -> anyhow::Result<Value>) {
-    if let Some(msg) = field(o, "message") {
-        if msg.is_object() {
-            for part in list_opt(field(msg, "content")) {
-                if !part.is_object() {
-                    continue;
+fn harvest_tool_refs(
+    t: &mut Transcript,
+    message: Option<&serde_json::Map<String, Value>>,
+    payload: Option<&serde_json::Map<String, Value>>,
+    decode_fn: fn(&[u8]) -> anyhow::Result<Value>,
+) {
+    if let Some(msg) = message {
+        for part in list_opt(msg.get("content")) {
+            let Some(pm) = part.as_object() else {
+                continue;
+            };
+            let pt = string_value_cow(pm.get("type"));
+            if matches!(pt.as_ref(), "tool_use" | "tool-call" | "toolCall") {
+                if let Some(inp) = pm.get("input") {
+                    extract_input_refs(t, inp);
                 }
-                let pt = str_at(part, &["type"]);
-                if matches!(pt.as_str(), "tool_use" | "tool-call" | "toolCall") {
-                    if let Some(inp) = field(part, "input") {
-                        extract_input_refs(t, inp);
-                    }
-                    if let Some(args) = field(part, "arguments") {
-                        extract_input_refs(t, args);
-                    }
+                if let Some(args) = pm.get("arguments") {
+                    extract_input_refs(t, args);
                 }
             }
-            for tc in list_opt(field(msg, "tool_calls")) {
-                if tc.is_object() {
-                    if let Some(args) = field(tc, "function.arguments") {
-                        extract_input_refs(t, args);
-                    }
-                    if let Some(inp) = field(tc, "input") {
-                        extract_input_refs(t, inp);
-                    }
+        }
+        for tc in list_opt(msg.get("tool_calls")) {
+            if let Some(tcm) = tc.as_object() {
+                if let Some(args) = tcm
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("arguments"))
+                {
+                    extract_input_refs(t, args);
+                }
+                if let Some(inp) = tcm.get("input") {
+                    extract_input_refs(t, inp);
                 }
             }
         }
     }
-    if let Some(p) = field(o, "payload") {
-        if p.is_object() {
-            let pt = str_at(p, &["type"]);
-            if pt == "function_call" || pt == "custom_tool_call" {
-                let raw_args = str_at(p, &["arguments", "input"]);
-                if raw_args.trim_start().starts_with('{') {
-                    if let Ok(v) = decode_fn(raw_args.as_bytes()) {
-                        extract_input_refs(t, &v);
-                    }
+    if let Some(p) = payload {
+        let pt = string_value_cow(p.get("type"));
+        if pt.as_ref() == "function_call" || pt.as_ref() == "custom_tool_call" {
+            let raw_args = {
+                let a = string_value_cow(p.get("arguments"));
+                if !a.is_empty() {
+                    a
+                } else {
+                    string_value_cow(p.get("input"))
+                }
+            };
+            if trim_start_fast(&raw_args).starts_with('{') {
+                if let Ok(v) = decode_fn(raw_args.as_bytes()) {
+                    extract_input_refs(t, &v);
                 }
             }
         }
     }
 }
 
-fn extract_input_refs(t: &mut Transcript, inp: &Value) {
-    if !inp.is_object() {
+pub(crate) fn extract_input_refs(t: &mut Transcript, inp: &Value) {
+    let Some(map) = inp.as_object() else {
         return;
-    }
+    };
     for k in [
         "file_path",
         "path",
@@ -1236,16 +1619,16 @@ fn extract_input_refs(t: &mut Transcript, inp: &Value) {
         "commit",
         "sha",
     ] {
-        let v = str_at(inp, &[k]);
+        let v = string_value_cow(map.get(k));
         if !v.is_empty() {
-            t.add_ref(&mask_sensitive(&v));
+            t.add_ref(&mask_sensitive_cow(&v));
         }
     }
     for k in ["paths", "files"] {
-        for item in list_opt(field(inp, k)) {
-            let s = string_value(Some(item));
+        for item in list_opt(map.get(k)) {
+            let s = string_value_cow(Some(item));
             if !s.is_empty() {
-                t.add_ref(&mask_sensitive(&s));
+                t.add_ref(&mask_sensitive_cow(&s));
             }
         }
     }

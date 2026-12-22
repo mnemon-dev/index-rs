@@ -32,10 +32,28 @@ extern "C" fn on_term_signal(_sig: i32) {
     SIGNAL_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+fn command_uses_cancel_watcher(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("sync" | "discover") => true,
+        Some("export") => args[1..]
+            .iter()
+            .any(|a| a == "-changes" || a == "--changes" || a.starts_with("-changes=") || a.starts_with("--changes=")),
+        Some("query") => args[1..].iter().any(|a| {
+            a == "-serve-stdio"
+                || a == "--serve-stdio"
+                || a.starts_with("-serve-stdio=")
+                || a.starts_with("--serve-stdio=")
+        }),
+        _ => false,
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let cancel = CancelToken::new();
     #[cfg(unix)]
-    {
+    if command_uses_cancel_watcher(&args) {
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         // SAFETY: registering an async-signal-safe handler that only sets an AtomicBool.
@@ -54,7 +72,21 @@ fn main() {
             }
         });
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: fd 1 is standard output; ManuallyDrop guarantees we never close fd 1 on drop.
+        // Writing directly to raw fd 1 bypasses std::io::Stdout's 1,024-byte LineWriter splitting.
+        let mut raw_stdout = std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(1) });
+        run_with_cancel(
+            &cancel,
+            &args,
+            Box::new(io::stdin()),
+            &mut *raw_stdout,
+            &mut io::stderr(),
+        )
+    };
+    #[cfg(not(unix))]
     let code = run_with_cancel(
         &cancel,
         &args,
@@ -776,6 +808,7 @@ fn run_query_serve_stdio(
     };
 
     let reader = BufReader::new(stdin);
+    let mut out_buf = Vec::with_capacity(4096);
     if !concurrent {
         for line_res in reader.lines() {
             if cancel.is_cancelled() {
@@ -786,79 +819,119 @@ fn run_query_serve_stdio(
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<StdioQueryRequest>(trimmed) {
-                Ok(req) => {
-                    let resp = handle_one(&guard, req);
-                    write_json(stdout, &resp);
-                }
-                Err(e) => {
-                    let resp = StdioQueryResponse {
-                        id: String::new(),
-                        result: None,
-                        error: format!("invalid request json: {e}"),
-                    };
-                    write_json(stdout, &resp);
-                }
+            let resp = match serde_json::from_str::<StdioQueryRequest>(trimmed) {
+                Ok(req) => handle_one(&guard, req),
+                Err(e) => StdioQueryResponse {
+                    id: String::new(),
+                    result: None,
+                    error: format!("invalid request json: {e}"),
+                },
+            };
+            out_buf.clear();
+            if serde_json::to_writer(&mut out_buf, &resp).is_ok() {
+                out_buf.push(b'\n');
+                let _ = stdout.write_all(&out_buf);
+                let _ = stdout.flush();
             }
         }
     } else {
+        const CONCURRENT_WORKERS: usize = 4;
+        const MAX_QUEUE_DEPTH: usize = 16;
         let (tx, rx) = std::sync::mpsc::channel::<StdioQueryResponse>();
-        let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let work_q = Arc::new((
+            Mutex::new((std::collections::VecDeque::<StdioQueryRequest>::with_capacity(MAX_QUEUE_DEPTH), false)),
+            Condvar::new(),
+            Condvar::new(),
+        ));
         let guard_ref = &guard;
         let handle_ref = &handle_one;
         let reader_res = thread::scope(|s| -> Result<(), String> {
-            let reader_handle = s.spawn(move || -> Result<(), String> {
-                thread::scope(|ws| -> Result<(), String> {
-                    for line_res in reader.lines() {
-                        if cancel.is_cancelled() {
-                            break;
+            for _ in 0..CONCURRENT_WORKERS {
+                let q_worker = Arc::clone(&work_q);
+                let tx_worker = tx.clone();
+                s.spawn(move || loop {
+                    let req = {
+                        let (lock, cvar_nonempty, cvar_notfull) = &*q_worker;
+                        let mut state = lock.lock();
+                        loop {
+                            if let Some(r) = state.0.pop_front() {
+                                cvar_notfull.notify_one();
+                                break r;
+                            }
+                            if state.1 {
+                                return;
+                            }
+                            cvar_nonempty.wait(&mut state);
                         }
-                        let line = line_res.map_err(|e| e.to_string())?;
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
+                    };
+                    let resp = handle_ref(guard_ref, req);
+                    let _ = tx_worker.send(resp);
+                });
+            }
+            let q_reader = Arc::clone(&work_q);
+            let tx_reader = tx;
+            let reader_handle = s.spawn(move || -> Result<(), String> {
+                struct CloseQueueGuard(
+                    Arc<(
+                        Mutex<(std::collections::VecDeque<StdioQueryRequest>, bool)>,
+                        Condvar,
+                        Condvar,
+                    )>,
+                );
+                impl Drop for CloseQueueGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar_nonempty, _) = &*self.0;
+                        let mut state = lock.lock();
+                        state.1 = true;
+                        cvar_nonempty.notify_all();
+                    }
+                }
+                let _close_guard = CloseQueueGuard(Arc::clone(&q_reader));
+                for line_res in reader.lines() {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let line = line_res.map_err(|e| e.to_string())?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let req = match serde_json::from_str::<StdioQueryRequest>(trimmed) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = tx_reader.send(StdioQueryResponse {
+                                id: String::new(),
+                                result: None,
+                                error: format!("invalid request json: {e}"),
+                            });
                             continue;
                         }
-                        let req = match serde_json::from_str::<StdioQueryRequest>(trimmed) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let _ = tx.send(StdioQueryResponse {
-                                    id: String::new(),
-                                    result: None,
-                                    error: format!("invalid request json: {e}"),
-                                });
-                                continue;
-                            }
-                        };
-                        {
-                            let (lock, cvar) = &*sem;
-                            let mut active = lock.lock();
-                            while *active >= 4 {
-                                cvar.wait(&mut active);
-                            }
-                            *active += 1;
-                        }
-                        let tx_worker = tx.clone();
-                        let sem_worker = Arc::clone(&sem);
-                        ws.spawn(move || {
-                            struct SemGuard(Arc<(Mutex<usize>, Condvar)>);
-                            impl Drop for SemGuard {
-                                fn drop(&mut self) {
-                                    let (lock, cvar) = &*self.0;
-                                    let mut active = lock.lock();
-                                    *active = active.saturating_sub(1);
-                                    cvar.notify_one();
-                                }
-                            }
-                            let _permit = SemGuard(sem_worker);
-                            let resp = handle_ref(guard_ref, req);
-                            let _ = tx_worker.send(resp);
-                        });
+                    };
+                    let (lock, cvar_nonempty, cvar_notfull) = &*q_reader;
+                    let mut state = lock.lock();
+                    while state.0.len() >= MAX_QUEUE_DEPTH {
+                        cvar_notfull.wait(&mut state);
                     }
-                    Ok(())
-                })
+                    state.0.push_back(req);
+                    cvar_nonempty.notify_one();
+                }
+                drop(tx_reader);
+                Ok(())
             });
-            while let Ok(resp) = rx.recv() {
-                write_json(stdout, &resp);
+            while let Ok(first) = rx.recv() {
+                out_buf.clear();
+                if serde_json::to_writer(&mut out_buf, &first).is_ok() {
+                    out_buf.push(b'\n');
+                }
+                while let Ok(more) = rx.try_recv() {
+                    if serde_json::to_writer(&mut out_buf, &more).is_ok() {
+                        out_buf.push(b'\n');
+                    }
+                }
+                if !out_buf.is_empty() {
+                    let _ = stdout.write_all(&out_buf);
+                    let _ = stdout.flush();
+                }
             }
             reader_handle
                 .join()
@@ -1394,8 +1467,9 @@ fn run_archive(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 }
 
 fn write_json<T: Serialize>(w: &mut dyn Write, v: &T) {
-    if let Ok(s) = serde_json::to_string(v) {
-        let _ = writeln!(w, "{s}");
+    if let Ok(mut buf) = serde_json::to_vec(v) {
+        buf.push(b'\n');
+        let _ = w.write_all(&buf);
         let _ = w.flush();
     }
 }

@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -27,6 +27,9 @@ const DEFAULT_MAX_ROWS: usize = 200;
 const MAX_RO_POOL_SIZE: usize = 4;
 const MAX_EXTERNAL_ATTACHED: usize = 5;
 const CWD_CACHE_TTL: Duration = Duration::from_millis(250);
+const MAX_RESULT_CACHE_ENTRIES: usize = 64;
+const MAX_RESULT_CACHE_BYTES: usize = 1_572_864;
+const MAX_SINGLE_RESULT_CACHE_BYTES: usize = 131_072;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
@@ -360,7 +363,9 @@ struct RoHandle {
     hz_attached: bool,
     has_hz_records: bool,
     has_origin: bool,
+    origin_not_null: bool,
     has_turn: bool,
+    turn_not_null: bool,
     has_hz_consolidated: bool,
     has_hz_directives: bool,
     has_device_cols: bool,
@@ -380,12 +385,21 @@ struct RoHandle {
     installed_ext_view: bool,
     installed_empty_hz: bool,
     cached_idx_sig: String,
+    cached_dv: i64,
+    cached_content_stamp: String,
     cached_gen: String,
+    cached_global_seq: i64,
+    cached_doc_global_sig: Option<(i64, i64)>,
     wm_cache: HashMap<String, ScopedWatermarkInfo>,
     ext_route_scope: String,
     ext_route_rows: Vec<ExtRouteRow>,
     fts_ready: bool,
     fts_full_sig: String,
+    fts_is_full_scope: bool,
+    fts_scope_key: String,
+    fts_gen: String,
+    fts_last_seq: i64,
+    fts_retracted_seq: i64,
 }
 
 struct DeadlineProgressGuard<'a> {
@@ -549,7 +563,7 @@ impl RoHandle {
                 scope.workspace_predicate("workspace_key"),
                 MAX_EXTERNAL_ATTACHED
             );
-            let mut stmt = self.conn.prepare(&q)?;
+            let mut stmt = self.conn.prepare_cached(&q)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -701,9 +715,11 @@ impl RoHandle {
         ] {
             stmts.push(format!("DROP VIEW IF EXISTS temp.{v}"));
         }
-        let scope_sess_pred = scope_where_sql(scope, "", self.has_origin);
-        let scope_alias_pred = scope_where_sql(scope, "s.", self.has_origin);
-        let turn_pred = turn_where_sql(scope, "m.", self.has_turn);
+        let scope_sess_pred =
+            scope_where_sql_opt(scope, "", self.has_origin, self.origin_not_null);
+        let scope_alias_pred =
+            scope_where_sql_opt(scope, "s.", self.has_origin, self.origin_not_null);
+        let turn_pred = turn_where_sql_opt(scope, "m.", self.has_turn, self.turn_not_null);
 
         stmts.push(format!(
             "CREATE TEMP VIEW sessions AS SELECT session_uid,agent,native_session_id,parent_session_uid,parent_relation,{origin_col},title,project_name,cwd,git_branch,primary_model,refs_text,started_at,ended_at,message_count,transcript_revision,last_index_seq,retracted_seq,status,{dev_cols},updated_at FROM {idx}.idx_sessions WHERE {scope_sess_pred}"
@@ -941,10 +957,57 @@ impl RoHandle {
             "{}|{}|{}|{}",
             wm.scope_key, wm.index_generation, wm.max_last_index_seq, wm.max_retracted_seq
         );
-        if self.fts_ready && self.fts_full_sig == wm_sig {
+        if self.fts_ready && self.fts_is_full_scope && self.fts_full_sig == wm_sig {
             return Ok(());
         }
         let _ = self.conn.execute_batch("PRAGMA query_only=OFF;");
+        let scope_pred = scope_where_sql_opt(scope, "s.", self.has_origin, self.origin_not_null);
+        let turn_pred = turn_where_sql_opt(scope, "m.", self.has_turn, self.turn_not_null);
+
+        if self.fts_ready
+            && self.fts_is_full_scope
+            && self.fts_scope_key == wm.scope_key
+            && self.fts_gen == wm.index_generation
+            && wm.max_retracted_seq == self.fts_retracted_seq
+            && wm.max_last_index_seq > self.fts_last_seq
+        {
+            let prev_seq = self.fts_last_seq;
+            let idx = self.idx_alias.clone();
+            let del_updated = format!(
+                "DELETE FROM temp.messages_fts WHERE rowid IN (SELECT m.msg_rowid FROM {idx}.idx_messages m WHERE m.index_seq > ?1)"
+            );
+            let mut ok = self
+                .conn
+                .prepare_cached(&del_updated)
+                .and_then(|mut st| st.execute(params![prev_seq]))
+                .is_ok();
+            if ok && !scope.include_automated && self.has_turn {
+                let del_dups = format!(
+                    "DELETE FROM temp.messages_fts WHERE rowid IN (SELECT old_m.msg_rowid FROM {idx}.idx_messages new_m JOIN {idx}.idx_messages old_m ON old_m.content_sha256=new_m.content_sha256 AND old_m.role=new_m.role WHERE new_m.index_seq > ?1 AND old_m.turn_kind='duplicate')"
+                );
+                ok = self
+                    .conn
+                    .prepare_cached(&del_dups)
+                    .and_then(|mut st| st.execute(params![prev_seq]))
+                    .is_ok();
+            }
+            if ok {
+                let ins_delta = format!(
+                    "INSERT INTO temp.messages_fts(rowid,dialogue_text) SELECT m.msg_rowid,m.dialogue_text FROM {idx}.idx_messages m JOIN {idx}.idx_sessions s ON s.session_uid=m.session_uid WHERE m.index_seq > ?1 AND {scope_pred} AND {turn_pred}"
+                );
+                if self
+                    .conn
+                    .prepare_cached(&ins_delta)
+                    .and_then(|mut st| st.execute(params![prev_seq]))
+                    .is_ok()
+                {
+                    self.fts_last_seq = wm.max_last_index_seq;
+                    self.fts_full_sig = wm_sig;
+                    return Ok(());
+                }
+            }
+        }
+
         if !self.fts_ready {
             self.conn.execute_batch(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts USING fts5(dialogue_text, tokenize='porter unicode61')",
@@ -955,12 +1018,15 @@ impl RoHandle {
         }
         let idx = &self.idx_alias;
         let q = format!(
-            "INSERT INTO temp.messages_fts(rowid,dialogue_text) SELECT m.msg_rowid,m.dialogue_text FROM {idx}.idx_sessions s CROSS JOIN {idx}.idx_messages m ON m.session_uid=s.session_uid WHERE {} AND {}",
-            scope_where_sql(scope, "s.", self.has_origin),
-            turn_where_sql(scope, "m.", self.has_turn)
+            "INSERT INTO temp.messages_fts(rowid,dialogue_text) SELECT m.msg_rowid,m.dialogue_text FROM {idx}.idx_sessions s CROSS JOIN {idx}.idx_messages m ON m.session_uid=s.session_uid WHERE {scope_pred} AND {turn_pred}"
         );
         self.conn.execute_batch(&q)?;
         self.fts_full_sig = wm_sig;
+        self.fts_is_full_scope = true;
+        self.fts_scope_key = wm.scope_key.clone();
+        self.fts_gen = wm.index_generation.clone();
+        self.fts_last_seq = wm.max_last_index_seq;
+        self.fts_retracted_seq = wm.max_retracted_seq;
         Ok(())
     }
 
@@ -985,7 +1051,7 @@ impl RoHandle {
             "{}|{}|{}|{}",
             wm.scope_key, wm.index_generation, wm.max_last_index_seq, wm.max_retracted_seq
         );
-        if self.fts_full_sig == wm_sig {
+        if self.fts_is_full_scope && self.fts_full_sig == wm_sig {
             return Ok(());
         }
         let mut match_exprs: Vec<String> = Vec::new();
@@ -1005,8 +1071,8 @@ impl RoHandle {
                 }
             }
         }
-        self.conn.execute_batch("DELETE FROM temp.messages_fts")?;
         if !match_exprs.is_empty() {
+            self.conn.execute_batch("DELETE FROM temp.messages_fts")?;
             let idx = &self.idx_alias;
             let lim = if has_limit && !has_order {
                 " LIMIT 400"
@@ -1015,25 +1081,118 @@ impl RoHandle {
             };
             let q = format!(
                 "INSERT OR IGNORE INTO temp.messages_fts(rowid,dialogue_text) SELECT m.msg_rowid,m.dialogue_text FROM {idx}.idx_messages_fts f CROSS JOIN {idx}.idx_messages m ON m.msg_rowid=f.rowid CROSS JOIN {idx}.idx_sessions s ON s.session_uid=m.session_uid WHERE f.idx_messages_fts MATCH ?1 AND {} AND {}{lim}",
-                scope_where_sql(scope, "s.", self.has_origin),
-                turn_where_sql(scope, "m.", self.has_turn)
+                scope_where_sql_opt(scope, "s.", self.has_origin, self.origin_not_null),
+                turn_where_sql_opt(scope, "m.", self.has_turn, self.turn_not_null)
             );
             if self
                 .conn
-                .execute(&q, params![match_exprs.join(" OR ")])
+                .prepare_cached(&q)
+                .and_then(|mut st| st.execute(params![match_exprs.join(" OR ")]))
                 .is_ok()
             {
                 self.fts_full_sig.clear();
+                self.fts_is_full_scope = false;
                 return Ok(());
             }
-            let _ = self.conn.execute_batch("DELETE FROM temp.messages_fts");
+            self.fts_is_full_scope = false;
+            self.fts_full_sig.clear();
         }
-        self.conn.execute_batch(
-            "INSERT INTO temp.messages_fts(rowid,dialogue_text) SELECT msg_rowid,dialogue_text FROM temp.messages",
-        )?;
-        self.fts_full_sig = wm_sig;
-        Ok(())
+        self.ensure_scoped_full_temp_fts(scope, wm)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ResultCacheKey {
+    Search {
+        scope_key: String,
+        wm_seq: i64,
+        wm_ret: i64,
+        wm_doc: String,
+        query: String,
+        session_uid: String,
+        min_seq: i64,
+        limit: usize,
+        mode_lower: String,
+    },
+    Query {
+        scope_key: String,
+        wm_seq: i64,
+        wm_ret: i64,
+        wm_doc: String,
+        hz_sig: String,
+        ext_sig: String,
+        sql: String,
+        max_rows: usize,
+    },
+}
+
+struct CachedResultEntry {
+    columns: Option<Vec<String>>,
+    rows: Option<Vec<Map<String, Value>>>,
+    row_count: usize,
+    truncated: bool,
+    est_bytes: usize,
+}
+
+#[derive(Default)]
+struct GuardResultCache {
+    db_sig: String,
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<ResultCacheKey, (u64, Arc<CachedResultEntry>)>,
+}
+
+fn estimate_result_bytes(cols: &Option<Vec<String>>, rows: &Option<Vec<Map<String, Value>>>) -> usize {
+    let mut bytes = 128usize;
+    if let Some(cs) = cols {
+        for c in cs {
+            bytes += c.len() + 24;
+        }
+    }
+    if let Some(rs) = rows {
+        for r in rs {
+            bytes += 64;
+            for (k, v) in r {
+                bytes += k.len() + 24;
+                if let Value::String(s) = v {
+                    bytes += s.len();
+                } else {
+                    bytes += 16;
+                }
+            }
+        }
+    }
+    bytes
+}
+
+fn is_cacheable_deterministic_sql(toks: &[SqlLexToken]) -> bool {
+    for t in toks {
+        match t.kind {
+            SqlLexKind::Ident if !t.quoted => {
+                if matches!(
+                    t.text.as_str(),
+                    "RANDOM"
+                        | "RANDOMBLOB"
+                        | "CHANGES"
+                        | "TOTAL_CHANGES"
+                        | "LAST_INSERT_ROWID"
+                        | "CURRENT_TIME"
+                        | "CURRENT_DATE"
+                        | "CURRENT_TIMESTAMP"
+                        | "SQLITE_MEMORY_USED"
+                ) {
+                    return false;
+                }
+            }
+            SqlLexKind::Str => {
+                if t.raw.trim().eq_ignore_ascii_case("now") {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 #[derive(Default)]
@@ -1046,6 +1205,8 @@ pub struct Guard {
     index_db_path: String,
     horizon_db_path: String,
     pool: Mutex<GuardPool>,
+    result_cache: Mutex<GuardResultCache>,
+    write_epoch: std::sync::atomic::AtomicU64,
 }
 
 struct OpenedScopeHandle {
@@ -1054,6 +1215,7 @@ struct OpenedScopeHandle {
     wm: Watermark,
     msg_count: i64,
     gen: String,
+    db_sig: String,
 }
 
 struct HandleReturnGuard<'a> {
@@ -1090,6 +1252,8 @@ impl Guard {
             index_db_path: index_db_path.into(),
             horizon_db_path: horizon_db_path.into(),
             pool: Mutex::new(GuardPool::default()),
+            result_cache: Mutex::new(GuardResultCache::default()),
+            write_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1100,7 +1264,76 @@ impl Guard {
             std::mem::take(&mut pool.idle)
         };
         drop(idle);
+        let mut rc = self.result_cache.lock();
+        rc.entries.clear();
+        rc.total_bytes = 0;
         Ok(())
+    }
+
+    fn get_cached_result(&self, db_sig: &str, key: &ResultCacheKey) -> Option<Arc<CachedResultEntry>> {
+        let mut rc = self.result_cache.lock();
+        if rc.db_sig != db_sig {
+            rc.db_sig = db_sig.to_string();
+            rc.entries.clear();
+            rc.total_bytes = 0;
+            return None;
+        }
+        rc.tick = rc.tick.wrapping_add(1);
+        let now_tick = rc.tick;
+        let entry = rc.entries.get_mut(key)?;
+        entry.0 = now_tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn put_cached_result(
+        &self,
+        db_sig: &str,
+        key: ResultCacheKey,
+        cols: &Option<Vec<String>>,
+        rows: &Option<Vec<Map<String, Value>>>,
+        row_count: usize,
+        truncated: bool,
+    ) {
+        let est_bytes = estimate_result_bytes(cols, rows);
+        if est_bytes > MAX_SINGLE_RESULT_CACHE_BYTES {
+            return;
+        }
+        let payload = Arc::new(CachedResultEntry {
+            columns: cols.clone(),
+            rows: rows.clone(),
+            row_count,
+            truncated,
+            est_bytes,
+        });
+        let mut rc = self.result_cache.lock();
+        if rc.db_sig != db_sig {
+            rc.db_sig = db_sig.to_string();
+            rc.entries.clear();
+            rc.total_bytes = 0;
+        }
+        if let Some((_, prev)) = rc.entries.remove(&key) {
+            rc.total_bytes = rc.total_bytes.saturating_sub(prev.est_bytes);
+        }
+        while (rc.entries.len() >= MAX_RESULT_CACHE_ENTRIES
+            || rc.total_bytes + est_bytes > MAX_RESULT_CACHE_BYTES)
+            && !rc.entries.is_empty()
+        {
+            let oldest_key = rc
+                .entries
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone());
+            let Some(ok) = oldest_key else {
+                break;
+            };
+            if let Some((_, removed)) = rc.entries.remove(&ok) {
+                rc.total_bytes = rc.total_bytes.saturating_sub(removed.est_bytes);
+            }
+        }
+        rc.tick = rc.tick.wrapping_add(1);
+        let now_tick = rc.tick;
+        rc.total_bytes += est_bytes;
+        rc.entries.insert(key, (now_tick, payload));
     }
 
     fn acquire_handle(&self) -> Result<RoHandle, IndexError> {
@@ -1118,6 +1351,7 @@ impl Guard {
             return Err(IndexError::msg(format!("index db missing: {e}")));
         }
         let conn = open_memory_uri_conn()?;
+        conn.set_prepared_statement_cache_capacity(128);
         conn.execute_batch(
             "PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2000; PRAGMA mmap_size=0;",
         )?;
@@ -1128,9 +1362,14 @@ impl Guard {
         )
         .map_err(|e| IndexError::msg(format!("attach index ro: {e}")))?;
 
-        let has_origin = db_table_has_column(&conn, &idx_alias, "idx_sessions", "origin_kind");
-        let has_turn = db_table_has_column(&conn, &idx_alias, "idx_messages", "turn_kind");
-        let has_device_cols = db_table_has_column(&conn, &idx_alias, "idx_sessions", "device_id");
+        let sess_cols = inspect_table_columns(&conn, &idx_alias, "idx_sessions");
+        let msg_cols = inspect_table_columns(&conn, &idx_alias, "idx_messages");
+        let has_origin = sess_cols.contains_key("origin_kind");
+        let origin_not_null = sess_cols.get("origin_kind").copied().unwrap_or(false);
+        let has_device_cols = sess_cols.contains_key("device_id");
+        let has_turn = msg_cols.contains_key("turn_kind");
+        let turn_not_null = msg_cols.get("turn_kind").copied().unwrap_or(false);
+
         let has_v3_docs = db_schema_has_table(&conn, &idx_alias, "idx_docs")
             && db_schema_has_table(&conn, &idx_alias, "idx_doc_sections");
         let has_doc_meta_cols = db_table_has_column(&conn, &idx_alias, "idx_docs", "mime");
@@ -1144,7 +1383,7 @@ impl Guard {
 
         let mut h = RoHandle {
             conn,
-            idx_inode: path_inode(&self.index_db_path),
+            idx_inode: cur_inode,
             idx_alias: idx_alias.clone(),
             hz_alias: format!("_h_{}", random_hex(4)),
             hz_path: String::new(),
@@ -1152,7 +1391,9 @@ impl Guard {
             hz_attached: false,
             has_hz_records: false,
             has_origin,
+            origin_not_null,
             has_turn,
+            turn_not_null,
             has_hz_consolidated: false,
             has_hz_directives: false,
             has_device_cols,
@@ -1172,12 +1413,21 @@ impl Guard {
             installed_ext_view: false,
             installed_empty_hz: false,
             cached_idx_sig: String::new(),
+            cached_dv: 0,
+            cached_content_stamp: String::new(),
             cached_gen: String::new(),
+            cached_global_seq: 0,
+            cached_doc_global_sig: None,
             wm_cache: HashMap::new(),
             ext_route_scope: String::new(),
             ext_route_rows: Vec::new(),
             fts_ready: false,
             fts_full_sig: String::new(),
+            fts_is_full_scope: false,
+            fts_scope_key: String::new(),
+            fts_gen: String::new(),
+            fts_last_seq: 0,
+            fts_retracted_seq: 0,
         };
         h.collect_schema_forbidden(&idx_alias, false)
             .map_err(|e| IndexError::msg(format!("inspect index schema: {e}")))?;
@@ -1220,57 +1470,136 @@ impl Guard {
         {
             let hr = holder.h();
             let _prog = DeadlineProgressGuard::new(&hr.conn, deadline);
+            let pragma_q = format!("PRAGMA {}.data_version", hr.idx_alias);
             let dv: i64 = hr
                 .conn
-                .query_row(
-                    &format!("PRAGMA {}.data_version", hr.idx_alias),
-                    [],
-                    |r| r.get(0),
-                )
+                .prepare_cached(&pragma_q)
+                .and_then(|mut st| st.query_row([], |r| r.get(0)))
                 .unwrap_or(0);
-            let cur_sig = format!("{dv}|{}", file_stat_sig(&self.index_db_path));
+            let stat_sig = file_stat_sig(&self.index_db_path);
+            let cur_sig = format!("{dv}|{stat_sig}");
+            let scope_key = scope.key();
+
+            if cur_sig == hr.cached_idx_sig && !hr.cached_gen.is_empty() {
+                let gen = hr.cached_gen.clone();
+                if let Some(info) = hr.wm_cache.get(&scope_key).cloned() {
+                    let epoch = self.write_epoch.load(std::sync::atomic::Ordering::Acquire);
+                    let db_sig = format!("{epoch}|{}", hr.cached_content_stamp);
+                    drop(_prog);
+                    let handle = holder.handle.take().expect("RoHandle present");
+                    return Ok(OpenedScopeHandle {
+                        handle,
+                        deadline,
+                        wm: info.wm,
+                        msg_count: info.msg_count,
+                        gen,
+                        db_sig,
+                    });
+                }
+            }
+
+            let mut known_doc_ver: Option<String> = None;
             if cur_sig != hr.cached_idx_sig || hr.cached_gen.is_empty() {
-                let gen: String = match hr.conn.query_row(
-                    &format!(
-                        "SELECT value FROM {}.idx_meta WHERE key='index_generation'",
-                        hr.idx_alias
-                    ),
-                    [],
-                    |r| r.get(0),
-                ) {
-                    Ok(g) => g,
-                    Err(e) => {
+                let meta_q = format!(
+                    "SELECT key, value FROM {}.idx_meta WHERE key IN ('index_generation','global_index_seq')",
+                    hr.idx_alias
+                );
+                let mut gen_opt: Option<String> = None;
+                let mut gseq = 0i64;
+                let meta_res: Result<(), rusqlite::Error> = (|| {
+                    let mut st = hr.conn.prepare_cached(&meta_q)?;
+                    let mut rows = st.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let k: String = r.get(0)?;
+                        let v: String = r.get(1)?;
+                        if k == "index_generation" {
+                            gen_opt = Some(v);
+                        } else if k == "global_index_seq" {
+                            gseq = v.parse::<i64>().unwrap_or(0);
+                        }
+                    }
+                    Ok(())
+                })();
+                let gen = match (meta_res, gen_opt) {
+                    (Ok(()), Some(g)) => g,
+                    (Err(e), _) => {
                         drop(_prog);
                         holder.broken = true;
                         return Err(IndexError::msg(format!("sqlguard watermark: {e}")));
                     }
+                    (Ok(()), None) => {
+                        drop(_prog);
+                        holder.broken = true;
+                        return Err(IndexError::msg(
+                            "sqlguard watermark: Query returned no rows",
+                        ));
+                    }
                 };
+
+                let new_doc_sig = if hr.has_v3_docs {
+                    let doc_q = format!(
+                        "SELECT COUNT(*), COALESCE(MAX(index_seq),0) FROM {}.idx_docs WHERE status='active'",
+                        hr.idx_alias
+                    );
+                    hr.conn
+                        .prepare_cached(&doc_q)
+                        .and_then(|mut st| st.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
+                        .ok()
+                } else {
+                    Some((0, 0))
+                };
+
+                let same_gen = !hr.cached_gen.is_empty() && hr.cached_gen == gen;
+                if !same_gen {
+                    hr.fts_full_sig.clear();
+                    hr.fts_is_full_scope = false;
+                }
+                if let Some((dc, _)) = new_doc_sig {
+                    if dc == 0 {
+                        known_doc_ver = Some(String::new());
+                    } else if same_gen && hr.cached_doc_global_sig == new_doc_sig {
+                        if let Some(prev_info) = hr.wm_cache.get(&scope_key) {
+                            known_doc_ver = Some(prev_info.wm.document_version.clone());
+                        }
+                    }
+                }
+                let new_content_stamp = format!(
+                    "{}|{}|{gseq}|{new_doc_sig:?}|{stat_sig}",
+                    hr.idx_inode, gen
+                );
+                if !hr.cached_idx_sig.is_empty()
+                    && dv != hr.cached_dv
+                    && new_content_stamp == hr.cached_content_stamp
+                {
+                    self.write_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 hr.cached_idx_sig = cur_sig;
+                hr.cached_dv = dv;
+                hr.cached_content_stamp = new_content_stamp;
                 hr.cached_gen = gen;
+                hr.cached_global_seq = gseq;
+                hr.cached_doc_global_sig = new_doc_sig;
                 hr.wm_cache.clear();
                 hr.ext_route_scope.clear();
+            } else if let Some((0, _)) = hr.cached_doc_global_sig {
+                known_doc_ver = Some(String::new());
             }
+
+            let epoch = self.write_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let db_sig = format!("{epoch}|{}", hr.cached_content_stamp);
+
             let gen = hr.cached_gen.clone();
-            let scope_key = scope.key();
-            if let Some(info) = hr.wm_cache.get(&scope_key).cloned() {
-                drop(_prog);
-                let handle = holder.handle.take().expect("RoHandle present");
-                return Ok(OpenedScopeHandle {
-                    handle,
-                    deadline,
-                    wm: info.wm,
-                    msg_count: info.msg_count,
-                    gen,
-                });
-            }
-            let (wm, msg_count) = query_scope_watermark_and_count(
+            let (wm, msg_count) = query_scope_watermark_and_count_fast(
                 &hr.conn,
                 &hr.idx_alias,
                 &scope_key,
                 &gen,
                 scope,
                 hr.has_origin,
+                hr.origin_not_null,
                 hr.has_v3_docs,
+                known_doc_ver,
             )
             .map_err(|e| IndexError::msg(format!("sqlguard watermark: {e}")))?;
             if hr.wm_cache.len() >= 64 {
@@ -1291,6 +1620,7 @@ impl Guard {
                 wm,
                 msg_count,
                 gen,
+                db_sig,
             })
         }
     }
@@ -1319,6 +1649,7 @@ impl Guard {
         let wm = opened.wm;
         let scope_msg_count = opened.msg_count;
         let gen = opened.gen;
+        let db_sig = opened.db_sig;
         let deadline = opened.deadline;
         let mut holder = HandleReturnGuard::new(self, opened.handle);
 
@@ -1331,6 +1662,36 @@ impl Guard {
         let hz_sig = holder.h().ensure_horizon_attached(hz_path)?;
         let ext_sig = holder.h().ensure_external_sqlite_attached(&req.scope)?;
         let toks = validate_and_lex_sql(&req.sql, Some(&holder.h().forbidden))?;
+        let cacheable_sql = is_cacheable_deterministic_sql(&toks);
+        let q_cache_key = if cacheable_sql {
+            let ck = ResultCacheKey::Query {
+                scope_key: wm.scope_key.clone(),
+                wm_seq: wm.max_last_index_seq,
+                wm_ret: wm.max_retracted_seq,
+                wm_doc: wm.document_version.clone(),
+                hz_sig: hz_sig.clone(),
+                ext_sig: ext_sig.clone(),
+                sql: req.sql.clone(),
+                max_rows: req.max_rows,
+            };
+            if let Some(hit) = self.get_cached_result(&db_sig, &ck) {
+                drop(holder);
+                return Ok(QueryResult {
+                    schema_version: SCHEMA_VERSION,
+                    columns: hit.columns.clone(),
+                    rows: hit.rows.clone(),
+                    row_count: hit.row_count,
+                    truncated: hit.truncated,
+                    watermark: wm,
+                    cache_hit: true,
+                    duration_ms: start.elapsed().as_micros() as f64 / 1000.0,
+                });
+            }
+            Some(ck)
+        } else {
+            None
+        };
+
         let cache_hit = match holder
             .h()
             .install_scope_views(&req.scope, &hz_sig, &ext_sig, &gen)
@@ -1397,10 +1758,15 @@ impl Guard {
         let (cols, out_rows, truncated) =
             scan_res.map_err(|e| IndexError::msg(format!("sqlguard exec: {e}")))?;
         let row_count = out_rows.len();
+        let cols_opt = Some(cols);
+        let rows_opt = Some(out_rows);
+        if let Some(ck) = q_cache_key {
+            self.put_cached_result(&db_sig, ck, &cols_opt, &rows_opt, row_count, truncated);
+        }
         Ok(QueryResult {
             schema_version: SCHEMA_VERSION,
-            columns: Some(cols),
-            rows: Some(out_rows),
+            columns: cols_opt,
+            rows: rows_opt,
             row_count,
             truncated,
             watermark: wm,
@@ -1423,6 +1789,7 @@ impl Guard {
         let opened = self.open_scoped_handle(&req.scope, req.timeout)?;
         let wm = opened.wm;
         let scope_msg_count = opened.msg_count;
+        let db_sig = opened.db_sig;
         let deadline = opened.deadline;
         let mut holder = HandleReturnGuard::new(self, opened.handle);
 
@@ -1439,11 +1806,38 @@ impl Guard {
             });
         }
 
+        let s_cache_key = ResultCacheKey::Search {
+            scope_key: wm.scope_key.clone(),
+            wm_seq: wm.max_last_index_seq,
+            wm_ret: wm.max_retracted_seq,
+            wm_doc: wm.document_version.clone(),
+            query: query.to_string(),
+            session_uid: req.session_uid.trim().to_string(),
+            min_seq: req.min_seq,
+            limit,
+            mode_lower: req.mode.trim().to_ascii_lowercase(),
+        };
+        if let Some(hit) = self.get_cached_result(&db_sig, &s_cache_key) {
+            drop(holder);
+            return Ok(QueryResult {
+                schema_version: SCHEMA_VERSION,
+                columns: hit.columns.clone(),
+                rows: hit.rows.clone(),
+                row_count: hit.row_count,
+                truncated: hit.truncated,
+                watermark: wm,
+                cache_hit: true,
+                duration_ms: start.elapsed().as_micros() as f64 / 1000.0,
+            });
+        }
+
         let has_origin = holder.h().has_origin;
+        let origin_not_null = holder.h().origin_not_null;
         let has_turn = holder.h().has_turn;
+        let turn_not_null = holder.h().turn_not_null;
         let mut scope_preds = vec![
-            scope_where_sql(&req.scope, "s.", has_origin),
-            turn_where_sql(&req.scope, "m.", has_turn),
+            scope_where_sql_opt(&req.scope, "s.", has_origin, origin_not_null),
+            turn_where_sql_opt(&req.scope, "m.", has_turn, turn_not_null),
         ];
         let mut scope_args: Vec<SqlValue> = Vec::new();
         let sid = req.session_uid.trim();
@@ -1459,6 +1853,7 @@ impl Guard {
         let use_small_scope_temp_fts = !req.scope.history()
             && scope_msg_count > 0
             && scope_msg_count <= 300
+            && wm.max_last_index_seq > 5_000
             && !req.mode.eq_ignore_ascii_case("docs");
 
         let _ = holder.h().conn.execute_batch("PRAGMA query_only=ON;");
@@ -1472,6 +1867,7 @@ impl Guard {
             }
             .map_err(|e| IndexError::msg(format!("sqlguard doc search exec: {e}")))?;
             let row_count = out_rows.as_ref().map_or(0, Vec::len);
+            self.put_cached_result(&db_sig, s_cache_key, &cols, &out_rows, row_count, truncated);
             return Ok(QueryResult {
                 schema_version: SCHEMA_VERSION,
                 columns: cols,
@@ -1488,6 +1884,7 @@ impl Guard {
             holder.h(),
             &req,
             &wm,
+            scope_msg_count,
             deadline,
             query,
             limit,
@@ -1513,6 +1910,7 @@ impl Guard {
                     holder.h(),
                     &req,
                     &wm,
+                    scope_msg_count,
                     deadline,
                     query,
                     limit,
@@ -1541,6 +1939,7 @@ impl Guard {
                             holder.h(),
                             &req,
                             &wm,
+                            scope_msg_count,
                             deadline,
                             query,
                             limit,
@@ -1551,7 +1950,7 @@ impl Guard {
                             &bigrams,
                         );
                     } else {
-                        scope_preds.push(scope_where_sql(
+                        scope_preds.push(scope_where_sql_opt(
                             &Scope {
                                 cwd: req.scope.cwd.clone(),
                                 include_automated: true,
@@ -1559,11 +1958,13 @@ impl Guard {
                             },
                             "s.",
                             has_origin,
+                            origin_not_null,
                         ));
                         if let Ok((more_cols, more, clipped, _)) = exec_search_pass(
                             holder.h(),
                             &req,
                             &wm,
+                            scope_msg_count,
                             deadline,
                             query,
                             limit,
@@ -1658,10 +2059,20 @@ impl Guard {
         }
 
         let row_count = out_rows.len();
+        let cols_opt = Some(cols);
+        let rows_opt = Some(out_rows);
+        self.put_cached_result(
+            &db_sig,
+            s_cache_key,
+            &cols_opt,
+            &rows_opt,
+            row_count,
+            truncated,
+        );
         Ok(QueryResult {
             schema_version: SCHEMA_VERSION,
-            columns: Some(cols),
-            rows: Some(out_rows),
+            columns: cols_opt,
+            rows: rows_opt,
             row_count,
             truncated,
             watermark: wm,
@@ -1676,6 +2087,7 @@ fn exec_search_pass(
     h: &mut RoHandle,
     req: &SearchRequest,
     wm: &Watermark,
+    scope_msg_count: i64,
     deadline: Instant,
     query: &str,
     limit: usize,
@@ -1704,14 +2116,36 @@ fn exec_search_pass(
         let _ = h.conn.execute_batch("PRAGMA query_only=ON;");
     }
 
+    let prefer_small_scope_scan = !req.scope.history()
+        && scope_msg_count > 0
+        && scope_msg_count <= 250
+        && wm.max_last_index_seq > 2_500
+        && en_toks.is_empty()
+        && !substring_toks.is_empty()
+        && substring_toks
+            .iter()
+            .all(|t| !t.contains('%') && !t.contains('_'));
+
+    let single_ascii_en_eq_query = en_toks.len() == 1
+        && substring_toks.is_empty()
+        && query.eq_ignore_ascii_case(&en_toks[0])
+        && en_toks[0].is_ascii();
+
     let idx = h.idx_alias.clone();
     if !en_toks.is_empty() {
         let mut fts_parts = Vec::with_capacity(en_toks.len());
         for tok in en_toks {
             fts_parts.push(format!("\"{}\"", tok.replace('"', "\"\"")));
             let low = tok.to_lowercase();
-            score_parts.push("(CASE WHEN lower(m.dialogue_text) LIKE ? THEN 2 ELSE 0 END)".to_string());
-            score_args.push(SqlValue::Text(format!("%{low}%")));
+            if single_ascii_en_eq_query {
+                score_parts
+                    .push("(CASE WHEN m.dialogue_text LIKE ? THEN 6 ELSE 0 END)".to_string());
+                score_args.push(SqlValue::Text(format!("%{low}%")));
+            } else {
+                score_parts
+                    .push("(CASE WHEN m.dialogue_text LIKE ? THEN 2 ELSE 0 END)".to_string());
+                score_args.push(SqlValue::Text(format!("%{low}%")));
+            }
             anchor_parts.push("NULLIF(instr(lower(m.dialogue_text),?),0)".to_string());
             anchor_args.push(SqlValue::Text(low));
         }
@@ -1728,16 +2162,31 @@ fn exec_search_pass(
     }
 
     let mut cjk2_fts_parts: Vec<String> = Vec::new();
-    for cn in substring_toks {
+    for (ti, cn) in substring_toks.iter().enumerate() {
         let rlen = cn.chars().count();
-        if rlen >= 3 {
-            let sub = format!("SELECT rowid FROM {idx}.idx_messages_trigram WHERE dialogue_text LIKE ?");
-            let pat = format!("%{cn}%");
-            cand_parts.push(sub.clone());
-            cand_args.push(SqlValue::Text(pat.clone()));
-            match_parts.push(format!("m.msg_rowid IN ({sub})"));
-            match_args.push(SqlValue::Text(pat));
-        } else if rlen == 2 && h.has_msg_cjk {
+        let redundant_trigram = rlen >= 3
+            && substring_toks.iter().enumerate().any(|(oj, other)| {
+                oj != ti
+                    && other.chars().count() >= 3
+                    && other.len() < cn.len()
+                    && cn.contains(other.as_str())
+            });
+        if prefer_small_scope_scan {
+            all_indexed = false;
+            match_parts.push("m.dialogue_text LIKE ?".to_string());
+            match_args.push(SqlValue::Text(format!("%{cn}%")));
+        } else if rlen >= 3 {
+            if !redundant_trigram {
+                let sub = format!(
+                    "SELECT rowid FROM {idx}.idx_messages_trigram WHERE dialogue_text LIKE ?"
+                );
+                let pat = format!("%{cn}%");
+                cand_parts.push(sub.clone());
+                cand_args.push(SqlValue::Text(pat.clone()));
+                match_parts.push(format!("m.msg_rowid IN ({sub})"));
+                match_args.push(SqlValue::Text(pat));
+            }
+        } else if rlen == 2 && h.has_msg_cjk && cn.chars().all(is_han) {
             cjk2_fts_parts.push(format!("\"{}\"", cn.replace('"', "\"\"")));
         } else {
             all_indexed = false;
@@ -1757,7 +2206,8 @@ fn exec_search_pass(
 
     if !cjk2_fts_parts.is_empty() {
         let cjk2_expr = cjk2_fts_parts.join(" OR ");
-        let sub = format!("SELECT rowid FROM {idx}.idx_messages_cjk WHERE idx_messages_cjk MATCH ?");
+        let sub =
+            format!("SELECT rowid FROM {idx}.idx_messages_cjk WHERE idx_messages_cjk MATCH ?");
         cand_parts.push(sub.clone());
         cand_args.push(SqlValue::Text(cjk2_expr.clone()));
         match_parts.push(format!("m.msg_rowid IN ({sub})"));
@@ -1775,19 +2225,33 @@ fn exec_search_pass(
         anchor_args.push(SqlValue::Text(query.to_string()));
     }
 
-    score_parts.push("(CASE WHEN m.dialogue_text LIKE ? THEN 4 ELSE 0 END)".to_string());
-    score_args.push(SqlValue::Text(format!("%{query}%")));
-    let score_expr = score_parts.join(" + ");
+    let is_const_6_substring = en_toks.is_empty()
+        && substring_toks.len() == 1
+        && substring_toks[0].eq_ignore_ascii_case(query)
+        && {
+            let rlen = substring_toks[0].chars().count();
+            rlen >= 3
+                || !all_indexed
+                || (rlen == 2 && h.has_msg_cjk && substring_toks[0].chars().all(is_han))
+        };
+
+    let score_expr = if is_const_6_substring {
+        score_parts.clear();
+        score_args.clear();
+        "6".to_string()
+    } else {
+        if !single_ascii_en_eq_query {
+            score_parts.push("(CASE WHEN m.dialogue_text LIKE ? THEN 4 ELSE 0 END)".to_string());
+            score_args.push(SqlValue::Text(format!("%{query}%")));
+        }
+        score_parts.join(" + ")
+    };
 
     let anchor_expr = if anchor_parts.is_empty() {
         "1".to_string()
     } else {
         format!("COALESCE({},1)", anchor_parts.join(","))
     };
-
-    let mut head_args = Vec::with_capacity(anchor_args.len() + score_args.len());
-    head_args.extend(anchor_args);
-    head_args.extend(score_args);
 
     let (mut select_cols, dedup_internal_col) = if req.mode.eq_ignore_ascii_case("messages") {
         (
@@ -1806,10 +2270,31 @@ fn exec_search_pass(
     };
 
     let (local, tie) = search_workspace_rank(&req.scope, "s.cwd");
-    if !local.is_empty() {
+    let has_local = !local.is_empty();
+    let top_cols_decl = if has_local {
+        "top_hits(rid, match_score, current_workspace)"
+    } else {
+        "top_hits(rid, match_score)"
+    };
+    let mut outer_select_cols = if req.mode.eq_ignore_ascii_case("messages") {
+        format!(
+            "m.message_uid,m.session_uid,m.ordinal,s.agent,s.title AS session_title,m.role,m.created_at,m.dialogue_text,m.byte_len,m.content_sha256,m.index_seq,substr(m.dialogue_text,MAX(1,({anchor_expr})-80),360) AS snippet,top_hits.match_score AS match_score"
+        )
+    } else {
+        format!(
+            "m.session_uid,m.message_uid,m.ordinal,m.role,m.created_at,s.agent,m.byte_len,substr(m.dialogue_text,MAX(1,({anchor_expr})-80),360) AS snippet,top_hits.match_score AS match_score,m.content_sha256 AS __dedup_sha"
+        )
+    };
+    if has_local {
         select_cols.push_str(&local);
         select_cols.push_str(",s.cwd");
+        outer_select_cols.push_str(",top_hits.current_workspace AS current_workspace,s.cwd");
     }
+
+    let can_split_scoped_sessions = !req.scope.all
+        && !has_local
+        && scope_preds.len() >= 2
+        && !scope_preds[1..].iter().any(|p| p.contains("s."));
 
     let fetch_limit = (limit * 4).max(limit + 16).min(400);
     let sql_str: String;
@@ -1823,24 +2308,40 @@ fn exec_search_pass(
     {
         let cand_cap = (fetch_limit * 2).max(400);
         sql_str = format!(
-            "WITH cand(rid) AS MATERIALIZED (SELECT f.rowid FROM {idx}.idx_messages_fts f CROSS JOIN {idx}.idx_messages m ON m.msg_rowid=f.rowid CROSS JOIN {idx}.idx_sessions s ON s.session_uid=m.session_uid WHERE f.idx_messages_fts MATCH ? AND {} ORDER BY f.rank LIMIT ?) SELECT {select_cols} FROM cand CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=cand.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid ORDER BY match_score DESC,{tie}m.created_at DESC,m.index_seq DESC LIMIT ?",
+            "WITH cand(rid) AS MATERIALIZED (SELECT f.rowid FROM {idx}.idx_messages_fts f CROSS JOIN {idx}.idx_messages m ON m.msg_rowid=f.rowid CROSS JOIN {idx}.idx_sessions s ON s.session_uid=m.session_uid WHERE f.idx_messages_fts MATCH ? AND {} ORDER BY f.rank LIMIT ?), {top_cols_decl} AS MATERIALIZED (SELECT m.msg_rowid, ({score_expr}) AS match_score{local} FROM cand CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=cand.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid ORDER BY match_score DESC,{tie}m.created_at DESC,m.index_seq DESC LIMIT ?) SELECT {outer_select_cols} FROM top_hits CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=top_hits.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid",
             scope_preds.join(" AND ")
         );
         final_args.extend(cand_args);
         final_args.extend_from_slice(scope_args);
         final_args.push(SqlValue::Integer(cand_cap as i64));
-        final_args.extend(head_args);
+        final_args.extend(score_args);
         final_args.push(SqlValue::Integer(fetch_limit as i64));
+        final_args.extend(anchor_args);
     } else if all_indexed && !cand_parts.is_empty() {
         sql_str = format!(
-            "WITH cand(rid) AS MATERIALIZED ({}) SELECT {select_cols} FROM cand CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=cand.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid WHERE {} ORDER BY match_score DESC,{tie}m.created_at DESC,m.index_seq DESC LIMIT ?",
+            "WITH cand(rid) AS MATERIALIZED ({}), {top_cols_decl} AS MATERIALIZED (SELECT m.msg_rowid, ({score_expr}) AS match_score{local} FROM cand CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=cand.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid WHERE {} ORDER BY match_score DESC,{tie}m.created_at DESC,m.index_seq DESC LIMIT ?) SELECT {outer_select_cols} FROM top_hits CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=top_hits.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid",
             cand_parts.join(" UNION "),
             scope_preds.join(" AND ")
         );
         final_args.extend(cand_args);
-        final_args.extend(head_args);
+        final_args.extend(score_args);
         final_args.extend_from_slice(scope_args);
         final_args.push(SqlValue::Integer(fetch_limit as i64));
+        final_args.extend(anchor_args);
+    } else if prefer_small_scope_scan && can_split_scoped_sessions {
+        let mut m_preds = Vec::with_capacity(scope_preds.len());
+        m_preds.extend_from_slice(&scope_preds[1..]);
+        m_preds.push(format!("({})", match_parts.join(" OR ")));
+        sql_str = format!(
+            "WITH {top_cols_decl} AS MATERIALIZED (SELECT m.msg_rowid, ({score_expr}) AS match_score FROM {idx}.idx_sessions AS s CROSS JOIN {idx}.idx_messages AS m ON m.session_uid=s.session_uid WHERE {} AND {} ORDER BY match_score DESC,m.created_at DESC,m.index_seq DESC LIMIT ?) SELECT {outer_select_cols} FROM top_hits CROSS JOIN {idx}.idx_messages AS m ON m.msg_rowid=top_hits.rid CROSS JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid",
+            scope_preds[0],
+            m_preds.join(" AND ")
+        );
+        final_args.extend(score_args);
+        final_args.extend_from_slice(scope_args);
+        final_args.extend(match_args);
+        final_args.push(SqlValue::Integer(fetch_limit as i64));
+        final_args.extend(anchor_args);
     } else {
         let mut preds = Vec::with_capacity(scope_preds.len() + 1);
         preds.push(format!("({})", match_parts.join(" OR ")));
@@ -1849,7 +2350,8 @@ fn exec_search_pass(
         sql_str = format!(
             "SELECT {select_cols} FROM {idx}.idx_messages AS m JOIN {idx}.idx_sessions AS s ON s.session_uid=m.session_uid WHERE {where_sql} ORDER BY match_score DESC,{tie}m.created_at DESC,m.index_seq DESC LIMIT ?"
         );
-        final_args.extend(head_args);
+        final_args.extend(anchor_args);
+        final_args.extend(score_args);
         final_args.extend(match_args);
         final_args.extend_from_slice(scope_args);
         final_args.push(SqlValue::Integer(fetch_limit as i64));
@@ -1913,7 +2415,7 @@ fn search_docs(
             let low = tok.to_lowercase();
             let pat = format!("%{low}%");
             score_parts.push(
-                "(CASE WHEN lower(sec.content_text) LIKE ? OR lower(sec.heading_path) LIKE ? THEN 2 ELSE 0 END)"
+                "(CASE WHEN sec.content_text LIKE ? OR sec.heading_path LIKE ? THEN 2 ELSE 0 END)"
                     .to_string(),
             );
             score_args.push(SqlValue::Text(pat.clone()));
@@ -1930,19 +2432,28 @@ fn search_docs(
     }
 
     let mut cjk2_fts_parts: Vec<String> = Vec::new();
-    for cn in cjk_toks {
+    for (ti, cn) in cjk_toks.iter().enumerate() {
         let rlen = cn.chars().count();
         let pat = format!("%{cn}%");
+        let redundant_trigram = rlen >= 3
+            && cjk_toks.iter().enumerate().any(|(oj, other)| {
+                oj != ti
+                    && other.chars().count() >= 3
+                    && other.len() < cn.len()
+                    && cn.contains(other.as_str())
+            });
         if rlen >= 3 {
-            let sub = format!(
-                "SELECT rowid FROM {idx}.idx_doc_sections_trigram WHERE content_text LIKE ? OR heading_path LIKE ?"
-            );
-            cand_parts.push(sub.clone());
-            cand_args.push(SqlValue::Text(pat.clone()));
-            cand_args.push(SqlValue::Text(pat.clone()));
-            match_parts.push(format!("sec.sec_rowid IN ({sub})"));
-            match_args.push(SqlValue::Text(pat.clone()));
-            match_args.push(SqlValue::Text(pat.clone()));
+            if !redundant_trigram {
+                let sub = format!(
+                    "SELECT rowid FROM {idx}.idx_doc_sections_trigram WHERE content_text LIKE ? OR heading_path LIKE ?"
+                );
+                cand_parts.push(sub.clone());
+                cand_args.push(SqlValue::Text(pat.clone()));
+                cand_args.push(SqlValue::Text(pat.clone()));
+                match_parts.push(format!("sec.sec_rowid IN ({sub})"));
+                match_args.push(SqlValue::Text(pat.clone()));
+                match_args.push(SqlValue::Text(pat.clone()));
+            }
         } else if rlen == 2 && h.has_doc_cjk {
             cjk2_fts_parts.push(format!("\"{}\"", cn.replace('"', "\"\"")));
         } else {
@@ -2059,7 +2570,7 @@ fn scan_query_rows(
     args: &[SqlValue],
     limit: usize,
 ) -> Result<(Vec<String>, Vec<Map<String, Value>>, bool), IndexError> {
-    let mut stmt = conn.prepare(sql_str)?;
+    let mut stmt = conn.prepare_cached(sql_str)?;
     let cols: Vec<String> = stmt
         .column_names()
         .into_iter()
@@ -2089,7 +2600,7 @@ fn scan_dedup_query_rows(
     limit: usize,
     strip_col: &str,
 ) -> Result<(Vec<String>, Vec<Map<String, Value>>, bool), IndexError> {
-    let mut stmt = conn.prepare(sql_str)?;
+    let mut stmt = conn.prepare_cached(sql_str)?;
     let raw_cols: Vec<String> = stmt
         .column_names()
         .into_iter()
@@ -2502,8 +3013,12 @@ fn rewrite_scoped_messages_fts(
         let mut where_idx: Option<usize> = None;
         let mut post_where_idx: Option<usize> = None;
         let mut has_compound = false;
+        let mut has_match = false;
 
         for j in (i + 1)..end_idx {
+            if toks[j].kind == SqlLexKind::Ident && !toks[j].quoted && toks[j].text == "MATCH" {
+                has_match = true;
+            }
             if depths[j] != bd {
                 continue;
             }
@@ -2547,7 +3062,7 @@ fn rewrite_scoped_messages_fts(
         if fts_decl_count == 0 {
             continue;
         }
-        if fts_decl_count > 1 || has_compound {
+        if fts_decl_count > 1 || has_compound || !has_match {
             return None;
         }
         blocks.push(FtsBlock {
@@ -2753,6 +3268,15 @@ pub(crate) fn sql_in_list(vals: &[String]) -> String {
 }
 
 pub(crate) fn scope_where_sql(scope: &Scope, alias: &str, has_origin: bool) -> String {
+    scope_where_sql_opt(scope, alias, has_origin, false)
+}
+
+pub(crate) fn scope_where_sql_opt(
+    scope: &Scope,
+    alias: &str,
+    has_origin: bool,
+    origin_not_null: bool,
+) -> String {
     let mut preds: Vec<String> = Vec::new();
     if scope.workspaces.is_some() || (!scope.all && !scope.cwd.is_empty()) {
         preds.push(scope.workspace_predicate(&format!("{alias}cwd")));
@@ -2764,9 +3288,15 @@ pub(crate) fn scope_where_sql(scope: &Scope, alias: &str, has_origin: bool) -> S
     }
     if !scope.include_automated {
         if has_origin {
-            preds.push(format!(
-                "COALESCE({alias}origin_kind,'human') IN ('human','acp_worker') AND COALESCE({alias}parent_relation,'')<>'subagent'"
-            ));
+            if origin_not_null {
+                preds.push(format!(
+                    "{alias}origin_kind IN ('human','acp_worker') AND COALESCE({alias}parent_relation,'')<>'subagent'"
+                ));
+            } else {
+                preds.push(format!(
+                    "COALESCE({alias}origin_kind,'human') IN ('human','acp_worker') AND COALESCE({alias}parent_relation,'')<>'subagent'"
+                ));
+            }
         } else {
             preds.push(format!("COALESCE({alias}parent_relation,'')<>'subagent'"));
         }
@@ -2779,10 +3309,49 @@ pub(crate) fn scope_where_sql(scope: &Scope, alias: &str, has_origin: bool) -> S
 }
 
 fn turn_where_sql(scope: &Scope, alias: &str, has_turn: bool) -> String {
+    turn_where_sql_opt(scope, alias, has_turn, false)
+}
+
+fn turn_where_sql_opt(
+    scope: &Scope,
+    alias: &str,
+    has_turn: bool,
+    turn_not_null: bool,
+) -> String {
     if scope.include_automated || !has_turn {
         return "1=1".to_string();
     }
-    format!("COALESCE({alias}turn_kind,'human') IN ('human','invoke','worker_reply')")
+    if turn_not_null {
+        format!("{alias}turn_kind IN ('human','invoke','worker_reply')")
+    } else {
+        format!("COALESCE({alias}turn_kind,'human') IN ('human','invoke','worker_reply')")
+    }
+}
+
+pub(crate) fn inspect_table_columns(
+    conn: &Connection,
+    schema_prefix: &str,
+    table: &str,
+) -> HashMap<String, bool> {
+    let q = if schema_prefix.is_empty() {
+        format!("PRAGMA table_info({table})")
+    } else {
+        format!("PRAGMA {schema_prefix}.table_info({table})")
+    };
+    let mut out = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(&q) else {
+        return out;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return out;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if let Ok(name) = row.get::<_, String>(1) {
+            let notnull = row.get::<_, i32>(3).unwrap_or(0) != 0;
+            out.insert(name, notnull);
+        }
+    }
+    out
 }
 
 pub(crate) fn query_scope_watermark_and_count(
@@ -2793,6 +3362,31 @@ pub(crate) fn query_scope_watermark_and_count(
     scope: &Scope,
     has_origin: bool,
     has_docs: bool,
+) -> Result<(Watermark, i64), IndexError> {
+    query_scope_watermark_and_count_fast(
+        conn,
+        schema_prefix,
+        scope_key,
+        gen,
+        scope,
+        has_origin,
+        false,
+        has_docs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_scope_watermark_and_count_fast(
+    conn: &Connection,
+    schema_prefix: &str,
+    scope_key: &str,
+    gen: &str,
+    scope: &Scope,
+    has_origin: bool,
+    origin_not_null: bool,
+    has_docs: bool,
+    known_doc_version: Option<String>,
 ) -> Result<(Watermark, i64), IndexError> {
     let mut wm = Watermark {
         scope_key: scope_key.to_string(),
@@ -2807,6 +3401,21 @@ pub(crate) fn query_scope_watermark_and_count(
     } else {
         format!("{schema_prefix}.")
     };
+    let sess_pred = scope_where_sql_opt(scope, "", has_origin, origin_not_null);
+    if let Some(doc_ver) = known_doc_version {
+        let q = format!(
+            "SELECT COALESCE(MAX(last_index_seq),0), COALESCE(MAX(retracted_seq),0), COALESCE(SUM(message_count),0) FROM {prefix}idx_sessions WHERE {sess_pred}"
+        );
+        let mut st = conn.prepare_cached(&q)?;
+        let msg_count = st.query_row([], |r| {
+            wm.max_last_index_seq = r.get(0)?;
+            wm.max_retracted_seq = r.get(1)?;
+            let cnt: i64 = r.get(2)?;
+            Ok(cnt)
+        })?;
+        wm.document_version = doc_ver;
+        return Ok((wm, msg_count));
+    }
     let version = if has_docs {
         format!(
             "(SELECT CASE WHEN COUNT(*)=0 THEN '' ELSE MAX(index_seq)||':'||COUNT(*) END FROM {prefix}idx_docs WHERE status='active' AND {})",
@@ -2816,10 +3425,10 @@ pub(crate) fn query_scope_watermark_and_count(
         "''".to_string()
     };
     let q = format!(
-        "SELECT COALESCE(MAX(last_index_seq),0), COALESCE(MAX(retracted_seq),0), COALESCE(SUM(message_count),0), {version} FROM {prefix}idx_sessions WHERE {}",
-        scope_where_sql(scope, "", has_origin)
+        "SELECT COALESCE(MAX(last_index_seq),0), COALESCE(MAX(retracted_seq),0), COALESCE(SUM(message_count),0), {version} FROM {prefix}idx_sessions WHERE {sess_pred}"
     );
-    let msg_count = conn.query_row(&q, [], |r| {
+    let mut st = conn.prepare_cached(&q)?;
+    let msg_count = st.query_row([], |r| {
         wm.max_last_index_seq = r.get(0)?;
         wm.max_retracted_seq = r.get(1)?;
         let cnt: i64 = r.get(2)?;

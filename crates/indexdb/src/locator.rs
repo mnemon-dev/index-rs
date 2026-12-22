@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use crate::local_scanners::{detect_local_mime, file_path_to_uri};
 use crate::schema::{
-    content_sha256, ArcVecLines, CachedDocLines, CachedReadFile, Store, StoreCache, SCHEMA_VERSION,
+    content_sha256, CachedDocLines, CachedDocText, CachedReadFile, Store, StoreCache,
+    SCHEMA_VERSION,
 };
 use crate::{
     deserialize_null_default, fi_inode, is_zero_i32, is_zero_isize, is_zero_usize,
@@ -210,12 +211,13 @@ impl Store {
             }
         }
 
-        let row_opt = {
+        let (row_opt, mut ctx_before, mut ctx_after) = {
             let conn = self.db.lock();
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT m.session_uid,s.agent,s.cwd,s.device_id,s.store_id,m.ordinal,m.role,m.created_at,m.dialogue_text,m.byte_len,m.content_sha256,m.locator_kind,m.source_locator,f.path FROM idx_messages m JOIN idx_sessions s ON s.session_uid=m.session_uid LEFT JOIN idx_files f ON f.file_id=m.source_file_id WHERE m.message_uid=?1",
-                params![req.message_uid],
-                |r| {
+            )?;
+            let row = stmt
+                .query_row(params![req.message_uid], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -232,9 +234,17 @@ impl Store {
                         r.get::<_, String>(12)?,
                         r.get::<_, Option<String>>(13)?,
                     ))
-                },
-            )
-            .optional()?
+                })
+                .optional()?;
+            drop(stmt);
+            let mut cb = Vec::new();
+            let mut ca = Vec::new();
+            if let Some((ref suid, _, _, _, _, ord, _, _, _, _, _, _, _, _)) = row {
+                if req.context_lines > 0 {
+                    (cb, ca) = fetch_neighbor_context_conn(&conn, suid, ord, req.context_lines);
+                }
+            }
+            (row, cb, ca)
         };
 
         let Some((
@@ -243,7 +253,7 @@ impl Store {
             cwd,
             device_id,
             store_id,
-            ord,
+            _ord,
             role,
             created_at,
             full_text,
@@ -337,10 +347,8 @@ impl Store {
             "modified".to_string()
         };
         if req.context_lines > 0 {
-            res.context_before =
-                self.fetch_neighbor_context(&res.session_uid, ord - req.context_lines, ord - 1);
-            res.context_after =
-                self.fetch_neighbor_context(&res.session_uid, ord + 1, ord + req.context_lines);
+            res.context_before = std::mem::take(&mut ctx_before);
+            res.context_after = std::mem::take(&mut ctx_after);
         }
         Ok(res)
     }
@@ -355,13 +363,16 @@ impl Store {
             ..Default::default()
         };
 
-        let row_opt = {
+        let (row_opt, mut doc_before, mut doc_after) = {
             let conn = self.db.lock();
-            match conn.query_row(
+            let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT d.doc_id,d.store_id,d.device_id,d.path,d.uri,d.mime,d.provider,d.workspace_key,d.title,d.updated_at,sec.ordinal,sec.heading_path,sec.start_line,sec.end_line,sec.anchor,sec.meta_json,sec.content_text,sec.content_sha256
 		FROM idx_doc_sections sec JOIN idx_docs d ON d.doc_id=sec.doc_id WHERE sec.section_uid=?1",
-                params![req.message_uid],
-                |r| {
+            ) else {
+                return Ok(None);
+            };
+            let row = match stmt
+                .query_row(params![req.message_uid], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -382,13 +393,22 @@ impl Store {
                         r.get::<_, String>(16)?,
                         r.get::<_, String>(17)?,
                     ))
-                },
-            )
-            .optional()
+                })
+                .optional()
             {
                 Ok(opt) => opt,
                 Err(_) => return Ok(None),
+            };
+            drop(stmt);
+            let mut cb = Vec::new();
+            let mut ca = Vec::new();
+            if let Some((ref doc_id, _, _, _, _, _, _, _, _, _, ord, _, _, _, _, _, _, _)) = row {
+                if req.context_lines > 0 && ord > 0 {
+                    (cb, ca) =
+                        fetch_neighbor_doc_sections_conn(&conn, doc_id, ord, req.context_lines);
+                }
             }
+            (row, cb, ca)
         };
 
         let Some((
@@ -500,7 +520,7 @@ impl Store {
                 .eq_ignore_ascii_case(&res.content_sha256);
         if !res.source_path.is_empty() {
             if res.mime == "text/markdown" || res.mime == "text/plain" {
-                match self.read_cached_doc_lines(&res.source_path) {
+            match self.read_cached_doc_slice(&res.source_path, res.start_line, res.end_line) {
                     Err((_, missing)) => {
                         if missing {
                             res.status = "missing".to_string();
@@ -509,19 +529,14 @@ impl Store {
                         }
                         verified = false;
                     }
-                    Ok(lines) => {
-                        let start_idx = res.start_line;
-                        if start_idx >= 1 && (start_idx as usize) <= lines.len() {
-                            let end = (res.end_line.max(start_idx) as usize).min(lines.len());
-                            let slice = lines[(start_idx as usize - 1)..end].join("\n");
-                            let slice_trimmed = slice.trim().to_string();
-                            verified = verified
-                                && content_sha256(&slice_trimmed)
-                                    .eq_ignore_ascii_case(&res.content_sha256);
-                            res.raw_source_line = slice_trimmed;
-                        } else {
-                            verified = false;
-                        }
+                    Ok(Some(slice_trimmed)) => {
+                        verified = verified
+                            && content_sha256(&slice_trimmed)
+                                .eq_ignore_ascii_case(&res.content_sha256);
+                        res.raw_source_line = slice_trimmed;
+                    }
+                    Ok(None) => {
+                        verified = false;
                     }
                 }
             } else if let Err(e) = fs::metadata(&res.source_path) {
@@ -539,70 +554,10 @@ impl Store {
             "modified".to_string()
         };
         if req.context_lines > 0 && ord > 0 {
-            res.context_before =
-                self.fetch_neighbor_doc_sections(&doc_id, ord - req.context_lines, ord - 1);
-            res.context_after =
-                self.fetch_neighbor_doc_sections(&doc_id, ord + 1, ord + req.context_lines);
+            res.context_before = std::mem::take(&mut doc_before);
+            res.context_after = std::mem::take(&mut doc_after);
         }
         Ok(Some(res))
-    }
-
-    fn fetch_neighbor_doc_sections(
-        &self,
-        doc_id: &str,
-        from_ord: i32,
-        to_ord: i32,
-    ) -> Vec<ContextMessage> {
-        if to_ord < from_ord || to_ord <= 0 {
-            return Vec::new();
-        }
-        let conn = self.db.lock();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT section_uid,ordinal,content_text FROM idx_doc_sections WHERE doc_id=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal ASC",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(params![doc_id, from_ord, to_ord], |r| {
-            Ok(ContextMessage {
-                message_uid: r.get(0)?,
-                ordinal: r.get(1)?,
-                role: "document".to_string(),
-                created_at: String::new(),
-                text: r.get(2)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
-    }
-
-    fn fetch_neighbor_context(
-        &self,
-        session_uid: &str,
-        from_ord: i32,
-        to_ord: i32,
-    ) -> Vec<ContextMessage> {
-        if to_ord < from_ord || to_ord <= 0 {
-            return Vec::new();
-        }
-        let conn = self.db.lock();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT message_uid,ordinal,role,created_at,dialogue_text FROM idx_messages WHERE session_uid=?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal ASC",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(params![session_uid, from_ord, to_ord], |r| {
-            Ok(ContextMessage {
-                message_uid: r.get(0)?,
-                ordinal: r.get(1)?,
-                role: r.get(2)?,
-                created_at: r.get(3)?,
-                text: r.get(4)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
     }
 
     fn read_cached_jsonl_byte_range(
@@ -675,7 +630,12 @@ impl Store {
         }
     }
 
-    fn read_cached_doc_lines(&self, path: &str) -> Result<ArcVecLines, (std::io::Error, bool)> {
+    fn read_cached_doc_slice(
+        &self,
+        path: &str,
+        start_line: i32,
+        end_line: i32,
+    ) -> Result<Option<String>, (std::io::Error, bool)> {
         let p = Path::new(path);
         let fi = match fs::metadata(p) {
             Ok(m) => m,
@@ -693,7 +653,12 @@ impl Store {
             let cache = self.mu.lock();
             if let Some(ent) = cache.doc_cache.get(path) {
                 if ent.size == sz && ent.mtime_ns == mt && (ino == 0 || ent.inode == ino) {
-                    return Ok(Arc::clone(&ent.lines));
+                    return Ok(slice_doc_lines(
+                        &ent.doc.text,
+                        &ent.doc.line_starts,
+                        start_line,
+                        end_line,
+                    ));
                 }
             }
         }
@@ -710,8 +675,19 @@ impl Store {
         if text.contains('\r') {
             text = text.replace("\r\n", "\n");
         }
-        let lines: ArcVecLines = Arc::new(text.split('\n').map(|s| s.to_string()).collect());
         if raw.len() <= (2 << 20) {
+            let mut starts = Vec::with_capacity((text.len() / 48).max(16));
+            starts.push(0usize);
+            for (idx, b) in text.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push(idx + 1);
+                }
+            }
+            let out = slice_doc_lines(&text, &starts, start_line, end_line);
+            let doc = CachedDocText {
+                text: Arc::new(text),
+                line_starts: Arc::new(starts),
+            };
             let mut cache = self.mu.lock();
             evict_cached_doc_locked(&mut cache, path);
             while cache.doc_cache_order.len() >= 16
@@ -728,14 +704,160 @@ impl Store {
                     size: sz,
                     mtime_ns: mt,
                     byte_len: raw.len(),
-                    lines: Arc::clone(&lines),
+                    doc,
                 },
             );
             cache.doc_cache_order.push(path.to_string());
             cache.doc_cache_bytes += raw.len();
+            return Ok(out);
         }
-        Ok(lines)
+
+        if start_line < 1 {
+            return Ok(None);
+        }
+        let want_start = start_line as usize;
+        let want_end = end_line.max(start_line) as usize;
+        let mut cur_line = 1usize;
+        let mut byte_start: Option<usize> = if want_start == 1 { Some(0) } else { None };
+        let mut byte_end: Option<usize> = None;
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                if cur_line == want_end {
+                    byte_end = Some(idx);
+                    break;
+                }
+                cur_line += 1;
+                if cur_line == want_start {
+                    byte_start = Some(idx + 1);
+                }
+            }
+        }
+        let Some(bs) = byte_start else {
+            return Ok(None);
+        };
+        let be = byte_end.unwrap_or(text.len());
+        Ok(Some(text[bs..be].trim().to_string()))
     }
+}
+
+fn slice_doc_lines(
+    text: &str,
+    line_starts: &[usize],
+    start_line: i32,
+    end_line: i32,
+) -> Option<String> {
+    let num_lines = line_starts.len();
+    if start_line < 1 || (start_line as usize) > num_lines {
+        return None;
+    }
+    let s_idx = start_line as usize;
+    let e_idx = (end_line.max(start_line) as usize).min(num_lines);
+    let bs = line_starts[s_idx - 1];
+    let be = if e_idx < num_lines {
+        line_starts[e_idx].saturating_sub(1)
+    } else {
+        text.len()
+    };
+    Some(text[bs..be].trim().to_string())
+}
+
+fn fetch_neighbor_context_conn(
+    conn: &rusqlite::Connection,
+    session_uid: &str,
+    ord: i32,
+    ctx: i32,
+) -> (Vec<ContextMessage>, Vec<ContextMessage>) {
+    if ctx <= 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let has_before = (ord - 1) > 0;
+    let has_after = (ord.saturating_add(ctx)) > 0;
+    if !has_before && !has_after {
+        return (Vec::new(), Vec::new());
+    }
+    let lo = if has_before {
+        ord.saturating_sub(ctx)
+    } else {
+        ord.saturating_add(1)
+    };
+    let hi = if has_after {
+        ord.saturating_add(ctx)
+    } else {
+        ord - 1
+    };
+    if hi < lo {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT message_uid,ordinal,role,created_at,dialogue_text FROM idx_messages WHERE session_uid=?1 AND ordinal BETWEEN ?2 AND ?3 AND ordinal<>?4 ORDER BY ordinal ASC",
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(rows) = stmt.query_map(params![session_uid, lo, hi, ord], |r| {
+        Ok(ContextMessage {
+            message_uid: r.get(0)?,
+            ordinal: r.get(1)?,
+            role: r.get(2)?,
+            created_at: r.get(3)?,
+            text: r.get(4)?,
+        })
+    }) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut before = Vec::with_capacity(ctx as usize);
+    let mut after = Vec::with_capacity(ctx as usize);
+    for cm in rows.flatten() {
+        if cm.ordinal < ord && has_before {
+            before.push(cm);
+        } else if cm.ordinal > ord && has_after {
+            after.push(cm);
+        }
+    }
+    (before, after)
+}
+
+fn fetch_neighbor_doc_sections_conn(
+    conn: &rusqlite::Connection,
+    doc_id: &str,
+    ord: i32,
+    ctx: i32,
+) -> (Vec<ContextMessage>, Vec<ContextMessage>) {
+    if ctx <= 0 || ord <= 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let has_before = (ord - 1) > 0;
+    let lo = if has_before {
+        ord.saturating_sub(ctx)
+    } else {
+        ord.saturating_add(1)
+    };
+    let hi = ord.saturating_add(ctx);
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT section_uid,ordinal,content_text FROM idx_doc_sections WHERE doc_id=?1 AND ordinal BETWEEN ?2 AND ?3 AND ordinal<>?4 ORDER BY ordinal ASC",
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(rows) = stmt.query_map(params![doc_id, lo, hi, ord], |r| {
+        Ok(ContextMessage {
+            message_uid: r.get(0)?,
+            ordinal: r.get(1)?,
+            role: "document".to_string(),
+            created_at: String::new(),
+            text: r.get(2)?,
+        })
+    }) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut before = Vec::with_capacity(ctx as usize);
+    let mut after = Vec::with_capacity(ctx as usize);
+    for cm in rows.flatten() {
+        if cm.ordinal < ord && has_before {
+            before.push(cm);
+        } else if cm.ordinal > ord {
+            after.push(cm);
+        }
+    }
+    (before, after)
 }
 
 fn val_as_i64(v: &Value) -> Option<i64> {
@@ -808,15 +930,27 @@ fn verify_jsonl_quote(raw_line: &str, quote: &str) -> (String, bool) {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_line) else {
         return (String::new(), false);
     };
-    let mut out_raw_line = raw_line.to_string();
-    let mut values: Vec<String> = Vec::new();
-    collect_jsonl_strings(&parsed, &mut values, &mut out_raw_line);
+    let mut was_masked = false;
+    if !quote.contains('\n') {
+        let mut matched = quote.is_empty();
+        scan_jsonl_single_quote(&parsed, quote, &mut matched, &mut was_masked);
+        let out_raw_line = if was_masked {
+            String::new()
+        } else {
+            raw_line.to_string()
+        };
+        return (out_raw_line, matched);
+    }
+    let mut values: Vec<String> = Vec::with_capacity(16);
+    collect_jsonl_strings(&parsed, &mut values, &mut was_masked);
+    let out_raw_line = if was_masked {
+        String::new()
+    } else {
+        raw_line.to_string()
+    };
     let contains = |part: &str| -> bool { values.iter().any(|t| t.contains(part)) };
     if quote.is_empty() || contains(quote) {
         return (out_raw_line, true);
-    }
-    if !quote.contains('\n') {
-        return (out_raw_line, false);
     }
     let mut matched = false;
     for part in quote.split('\n') {
@@ -831,23 +965,63 @@ fn verify_jsonl_quote(raw_line: &str, quote: &str) -> (String, bool) {
     (out_raw_line, matched)
 }
 
-fn collect_jsonl_strings(v: &Value, values: &mut Vec<String>, out_raw_line: &mut String) {
+fn scan_jsonl_single_quote(v: &Value, quote: &str, matched: &mut bool, was_masked: &mut bool) {
+    if *matched && *was_masked {
+        return;
+    }
     match v {
         Value::String(x) => {
-            let text = sessioninput::indexed_message_text(x);
-            if &text != x {
-                out_raw_line.clear();
+            if !x.is_empty() {
+                let text = sessioninput::indexed_message_text_cow(x);
+                if text.as_ref() != x.as_str() {
+                    *was_masked = true;
+                }
+                if !*matched && text.contains(quote) {
+                    *matched = true;
+                }
             }
-            values.push(text);
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_jsonl_strings(item, values, out_raw_line);
+                scan_jsonl_single_quote(item, quote, matched, was_masked);
+                if *matched && *was_masked {
+                    return;
+                }
             }
         }
         Value::Object(map) => {
             for item in map.values() {
-                collect_jsonl_strings(item, values, out_raw_line);
+                scan_jsonl_single_quote(item, quote, matched, was_masked);
+                if *matched && *was_masked {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_jsonl_strings(v: &Value, values: &mut Vec<String>, was_masked: &mut bool) {
+    match v {
+        Value::String(x) => {
+            if !x.is_empty() {
+                let text = sessioninput::indexed_message_text_cow(x);
+                if text.as_ref() != x.as_str() {
+                    *was_masked = true;
+                }
+                values.push(text.into_owned());
+            } else {
+                values.push(String::new());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_jsonl_strings(item, values, was_masked);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_jsonl_strings(item, values, was_masked);
             }
         }
         _ => {}
