@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-linux:
     name: Test (Linux)
@@ -21,6 +25,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -37,6 +46,9 @@ jobs:
           cargo build --locked --release --bin mnemon-index
           ./target/release/mnemon-index --version
 
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
   smoke-windows:
     name: Build & Smoke (Windows)
     runs-on: windows-latest
@@ -46,6 +58,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -89,3 +106,6 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($resOut -join "`n") -notmatch '"status"\s*:\s*"verified"') {
             throw "resolve failed: $resOut"
           }
+
+      - name: Test Windows npm tooling
+        run: npm test --prefix npm/cli

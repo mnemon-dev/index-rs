@@ -7,17 +7,60 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.0.0)"
+        description: "Release tag to build and publish (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
+        type: string
+      npm_only:
+        description: "Publish @mnemon-dev/mnemon-index to npm from existing GitHub Release assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  test:
+    name: Workspace & npm Test Gate
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked --workspace
+
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
   build:
     name: Build (${{ matrix.name }})
+    needs: test
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -25,14 +68,14 @@ jobs:
           - name: darwin_amd64
             os_name: darwin
             arch_name: amd64
-            runner: macos-latest
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             bin_name: mnemon-index
             use_zig: false
           - name: darwin_arm64
             os_name: darwin
             arch_name: arm64
-            runner: macos-latest
+            runner: macos-15-intel
             target: aarch64-apple-darwin
             bin_name: mnemon-index
             use_zig: false
@@ -226,6 +269,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -295,3 +339,81 @@ jobs:
               --generate-notes
           fi
           gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" --json tagName,url,assets
+
+  npm-release:
+    name: Publish npm Package (@mnemon-dev/mnemon-index)
+    needs: publish
+    if: >-
+      always() && (
+        needs.publish.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.npm_only)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && !inputs.npm_only) && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "${RAW_TAG#v}" ]; then
+            echo "ERROR: could not derive version from tag '$RAW_TAG'" >&2
+            exit 1
+          fi
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node and npm registry authentication
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.20.0
+          registry-url: https://registry.npmjs.org
+
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
+      - name: Download build artifacts
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download verified GitHub Release archives
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.npm_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${{ steps.meta.outputs.tag }}" -R "${GITHUB_REPOSITORY}" -D dist
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Stage npm packages
+        run: >-
+          node scripts/build-npm-packages.mjs
+          --version "${{ steps.meta.outputs.tag }}"
+          --dist dist
+          --output dist/npm
+
+      - name: Verify npm packages and launcher
+        run: node scripts/verify-npm-packages.mjs dist/npm/packages.json
+
+      - name: Publish platform artifacts, then the CLI package
+        run: node scripts/publish-npm-packages.mjs dist/npm/packages.json
+        env:
+          # Used only to bootstrap the package; trusted publishing uses OIDC.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
